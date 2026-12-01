@@ -44,6 +44,54 @@ catalog.close()
 .venv/bin/python -B demo_catalog.py
 ```
 
+# Score corrections and seat allocation
+
+Scorers submit corrections with `catalog.apply_scores(changes)`, where `changes` holds 1–256 `(origin, item, revision, score)` tuples. `revision` is a positive 64-bit integer and starts at 0 for the sealed row; `score` is a signed 64-bit integer, or `None` to withdraw the task. Each task keeps its own maximum revision: a higher revision replaces the current value (including withdraw/reinstate), a lower one is ignored, and the same revision with a different value raises `ScoreConflict` carrying `origin`, `item`, `revision`. Same revision and same value is a harmless replay. The batch is all-or-nothing; shape, range or unknown-identity problems raise `ValueError` before anything is stored, and the return value counts only the tasks whose revision actually advanced. Withdrawn tasks keep their revision, so a late older correction cannot revive them after the catalog is reopened.
+
+`sched.catalog.allocate(queues, origin_caps)` plans dispatch but does not dispatch: it returns `((queue, rows), ...)` in input order, each `rows` a tuple of `(origin, item, score)` sorted by `(-score, origin, item)`. A queue entry is `(name, seats, minimum, prefixes)`: a row is eligible when its effective score is at least `minimum` and its item starts with any prefix (an empty prefix list accepts every item). `origin_caps` maps each logical origin to a quota of 0–16 shared across all queues; unlisted origins get 0. At most one row per identity is assigned. The planner first maximizes the number of filled seats; among equal counts it picks the lexicographically smallest set of rank keys as one merged sequence, then the lexicographically smallest placement, comparing each queue's sorted rank keys in input order with empty seats padded past every row. This reads only catalog metadata, so it works while shard files are offline. Both entry points persist through `close()` and reopening, and upgrade catalogs created by the previous version on open.
+
+```python
+from pathlib import Path
+from ranking import RankCatalog, ScoreConflict, seal
+
+root = Path('alloc-run'); root.mkdir(exist_ok=True)
+red = seal(root / 'red.db', [('flex', 100), ('urgent0', 99), ('urgent1', 97)])
+blue = seal(root / 'blue.db', [('urgent2', 60), ('deep', 98)])
+catalog = RankCatalog.create(root / 'catalog.db', [red, blue])
+
+queues = [('interactive', 1, 10, ['urgent']), ('batch', 1, 10, ['flex', 'deep'])]
+caps = {'red.db': 1, 'blue.db': 1}
+assert catalog.allocate(queues, caps) == (
+    ('interactive', (('blue.db', 'urgent2', 60),)),
+    ('batch', (('red.db', 'flex', 100),)))
+
+# Lower red.db/flex at revision 2: the shared origin quota reshuffles both seats.
+assert catalog.apply_scores([('red.db', 'flex', 2, 5)]) == 1
+assert catalog.allocate(queues, caps) == (
+    ('interactive', (('red.db', 'urgent0', 99),)),
+    ('batch', (('blue.db', 'deep', 98),)))
+
+# A lower revision and a replay both advance nothing and change nothing.
+assert catalog.apply_scores([('red.db', 'flex', 1, 120)]) == 0
+assert catalog.apply_scores([('red.db', 'flex', 2, 5)]) == 0
+
+# Withdraw at revision 4, then try to sneak in an older value at revision 3.
+assert catalog.apply_scores([('blue.db', 'deep', 4, None)]) == 1
+assert catalog.apply_scores([('blue.db', 'deep', 3, 400)]) == 0
+assert catalog.allocate(queues, caps)[1] == ('batch', ())   # empty seat
+
+try:                                       # same revision, different value
+    catalog.apply_scores([('red.db', 'flex', 2, 999)])
+except ScoreConflict as error:
+    assert (error.origin, error.item, error.revision) == ('red.db', 'flex', 2)
+
+assert catalog.apply_scores([('blue.db', 'deep', 5, 400)]) == 1  # reinstate
+assert catalog.allocate(queues, caps)[1] == ('batch', (('blue.db', 'deep', 400),))
+catalog.close()
+```
+
+Because `allocate` is a plan query, call it again after every correction; the caller is responsible for actually dispatching the returned rows.
+
 Python 3.9+ and the standard library. Run on a local filesystem supporting hard links.
 
 ```sh
@@ -56,3 +104,4 @@ python3 -m venv .venv
 ```text
 exact=(('main.db', 'leader', 95), ('main.db', 'runner', 80)) skipped=('cold.db',) refused=challenger.db
 ```
+

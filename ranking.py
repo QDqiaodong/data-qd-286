@@ -28,6 +28,17 @@ class LayoutRejected(Exception):
         super().__init__(message)
 
 
+class ScoreConflict(Exception):
+    """Two different values were submitted for one identity at the same revision."""
+
+    def __init__(self, origin, item, revision):
+        self.origin = origin
+        self.item = item
+        self.revision = revision
+        super().__init__(
+            f'conflicting score for {(origin, item)!r} at revision {revision}')
+
+
 @dataclass(frozen=True)
 class Shard:
     path: Path
@@ -114,6 +125,11 @@ MAX_OPEN_CURSORS = 16
 MAX_NAME_BYTES = 256
 MIN_SCORE = -(2 ** 63)
 MAX_SCORE = 2 ** 63 - 1
+MAX_SCORE_CHANGES = 256
+MAX_QUEUES = 6
+MAX_SEATS = 16
+MAX_PREFIXES = 8
+MAX_ORIGIN_CAP = 16
 
 
 def _check_name(value, field):
@@ -264,6 +280,133 @@ def _descriptor(entry):
     return Fragment(Path(path), identity, nrows)
 
 
+class _Dinic:
+    """Small integer max-flow solver used by the allocation planner."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.graph = [[] for _ in range(nodes)]
+
+    def add(self, source, target, capacity):
+        forward = [target, capacity, len(self.graph[target])]
+        backward = [source, 0, len(self.graph[source])]
+        self.graph[source].append(forward)
+        self.graph[target].append(backward)
+
+    def max_flow(self, source, sink):
+        total = 0
+        while True:
+            level = [-1] * self.nodes
+            level[source] = 0
+            queue = [source]
+            for node in queue:
+                for target, capacity, _ in self.graph[node]:
+                    if capacity > 0 and level[target] < 0:
+                        level[target] = level[node] + 1
+                        queue.append(target)
+            if level[sink] < 0:
+                return total
+            position = [0] * self.nodes
+
+            def push(node, limit):
+                if node == sink:
+                    return limit
+                edges = self.graph[node]
+                while position[node] < len(edges):
+                    edge = edges[position[node]]
+                    target, capacity, reverse = edge
+                    if capacity > 0 and level[target] == level[node] + 1:
+                        sent = push(target, min(limit, capacity))
+                        if sent:
+                            edge[1] -= sent
+                            self.graph[target][reverse][1] += sent
+                            return sent
+                    position[node] += 1
+                return 0
+
+            while True:
+                sent = push(source, 1 << 62)
+                if not sent:
+                    break
+                total += sent
+
+
+def _flow_edges(row_specs, seats, caps, forced=frozenset(), fixed=None):
+    """Build (nodes, source, sink, edges) for rows -> queues/origins -> sink.
+
+    Each row spec is (origin, allowed queues); a row may be used at most once,
+    a queue holds at most its seats, and an origin at most its cap.  Duplicate
+    specs model separate logical rows that may compete for the same limits.
+    Rows in `forced` carry a lower bound of one on their origin edge.  When a
+    row index appears in `fixed`, it may only use that one queue, with a lower
+    bound of one, so the flow must place it there.
+    """
+    fixed = fixed or {}
+    queue_count = len(seats)
+    row_count = len(row_specs)
+    origins = sorted({origin for origin, _ in row_specs})
+    origin_node = {origin: 1 + queue_count + row_count + index
+                   for index, origin in enumerate(origins)}
+    source = 0
+    sink = 1 + queue_count + row_count + len(origins)
+    edges = []
+    for queue_index, capacity in enumerate(seats):
+        if capacity > 0:
+            edges.append((source, 1 + queue_index, 0, capacity))
+    for index, (origin, allowed) in enumerate(row_specs):
+        row_node = 1 + queue_count + index
+        if index in fixed:
+            queue_index = fixed[index]
+            edges.append((1 + queue_index, row_node, 1, 1))
+        else:
+            for queue_index in allowed:
+                if seats[queue_index] > 0:
+                    edges.append((1 + queue_index, row_node, 0, 1))
+        lower = 1 if index in forced or index in fixed else 0
+        edges.append((row_node, origin_node[origin], lower, 1))
+    for origin, node in origin_node.items():
+        capacity = caps.get(origin, 0)
+        if capacity > 0:
+            edges.append((node, sink, 0, capacity))
+    return sink + 1, source, sink, edges
+
+
+def _max_flow(row_specs, seats, caps):
+    nodes, source, sink, edges = _flow_edges(row_specs, seats, caps)
+    solver = _Dinic(nodes)
+    for start, end, _, high in edges:
+        solver.add(start, end, high)
+    return solver.max_flow(source, sink)
+
+
+def _has_feasible_flow(row_specs, seats, caps, forced, fixed, value):
+    """True if exactly `value` rows can be selected given forced/fixed rows."""
+    nodes, source, sink, edges = _flow_edges(row_specs, seats, caps, forced, fixed)
+    balance = [0] * nodes
+    solver = _Dinic(nodes + 2)
+    super_source, super_sink = nodes, nodes + 1
+    for start, end, low, high in edges:
+        if low > high:
+            return False
+        if high > low:
+            solver.add(start, end, high - low)
+        balance[start] -= low
+        balance[end] += low
+    # A sink->source edge pinned at the target value turns the s-t flow into
+    # a circulation, so satisfying all lower bounds also fixes the total.
+    balance[sink] -= value
+    balance[source] += value
+    required = 0
+    for node, amount in enumerate(balance):
+        if amount > 0:
+            solver.add(super_source, node, amount)
+            required += amount
+        else:
+            solver.add(node, super_sink, -amount)
+    return solver.max_flow(super_source, super_sink) == required
+
+
+
 class RankCatalog:
     """Persistent catalog publishing equivalent fragment layouts to paged readers.
 
@@ -288,6 +431,12 @@ class RankCatalog:
         if version != '1':
             self._db.close()
             raise ValueError(f'unsupported catalog version {version!r}')
+        # Older catalogs gain the revision table on first open; untouched
+        # revisions then read as 0 and no effective score exists yet.
+        with self._db:
+            self._db.execute('CREATE TABLE IF NOT EXISTS revisions (origin TEXT NOT NULL,'
+                             ' item TEXT NOT NULL, revision INTEGER NOT NULL,'
+                             ' score INTEGER, PRIMARY KEY (origin, item))')
 
     @classmethod
     def create(cls, path, shards):
@@ -332,6 +481,214 @@ class RankCatalog:
     def _require_open(self):
         if self._db is None:
             raise ValueError('catalog is closed')
+
+    def _origins(self):
+        return {origin for origin, in self._db.execute('SELECT DISTINCT origin FROM layout_rows')}
+
+    def apply_scores(self, changes):
+        """Apply score corrections; returns how many revisions actually advanced.
+
+        Each change is (origin, item, revision, score) where score is a signed
+        64-bit integer or None to withdraw the row.  The batch is atomic: any
+        ValueError (shape, range or unknown identity) or ScoreConflict leaves
+        every stored value and revision untouched.
+        """
+        self._require_open()
+        if not isinstance(changes, (list, tuple)):
+            raise ValueError('changes must be a list or tuple')
+        if not 1 <= len(changes) <= MAX_SCORE_CHANGES:
+            raise ValueError(f'changes must hold between 1 and {MAX_SCORE_CHANGES} entries')
+        parsed, seen = [], set()
+        for change in changes:
+            if not isinstance(change, (list, tuple)) or len(change) != 4:
+                raise ValueError('each change must be (origin, item, revision, score)')
+            origin, item, revision, score = change
+            _check_name(origin, 'origin')
+            _check_name(item, 'item')
+            if type(revision) is not int or not 1 <= revision <= MAX_SCORE:
+                raise ValueError('revision must be an integer from 1 to 2**63 - 1')
+            if score is not None:
+                _check_score(score)
+            identity = (origin, item)
+            if identity in seen:
+                raise ValueError(f'duplicate logical identity {identity!r} in one batch')
+            seen.add(identity)
+            parsed.append((origin, item, revision, score))
+        for origin, item, _, _ in parsed:
+            if self._db.execute('SELECT 1 FROM layout_rows WHERE origin=? AND item=?',
+                                (origin, item)).fetchone() is None:
+                raise ValueError(f'unknown logical identity {(origin, item)!r}')
+        advanced = 0
+        with self._db:
+            for origin, item, revision, score in parsed:
+                current = self._db.execute(
+                    'SELECT revision,score FROM revisions WHERE origin=? AND item=?',
+                    (origin, item)).fetchone()
+                current_revision = current[0] if current is not None else 0
+                if revision < current_revision:
+                    continue
+                if revision == current_revision:
+                    if current is None or current[1] != score:
+                        raise ScoreConflict(origin, item, revision)
+                    continue
+                if current is None:
+                    self._db.execute('INSERT INTO revisions VALUES (?,?,?,?)',
+                                     (origin, item, revision, score))
+                else:
+                    self._db.execute('UPDATE revisions SET revision=?,score=?'
+                                     ' WHERE origin=? AND item=?',
+                                     (revision, score, origin, item))
+                advanced += 1
+        return advanced
+
+    def _check_queues(self, queues):
+        if not isinstance(queues, (list, tuple)):
+            raise ValueError('queues must be a list or tuple')
+        if not 1 <= len(queues) <= MAX_QUEUES:
+            raise ValueError(f'queues must hold between 1 and {MAX_QUEUES} entries')
+        spec, names = [], set()
+        total = 0
+        for entry in queues:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                raise ValueError('each queue must be (name, seats, minimum, prefixes)')
+            name, seats, minimum, prefixes = entry
+            _check_name(name, 'queue name')
+            if name in names:
+                raise ValueError('queue names must be distinct')
+            names.add(name)
+            if type(seats) is not int or not 1 <= seats <= MAX_SEATS:
+                raise ValueError(f'seats must be an integer from 1 to {MAX_SEATS}')
+            total += seats
+            _check_score(minimum)
+            if not isinstance(prefixes, (list, tuple)):
+                raise ValueError('prefixes must be a list or tuple')
+            if len(prefixes) > MAX_PREFIXES:
+                raise ValueError(f'prefixes holds at most {MAX_PREFIXES} entries')
+            for prefix in prefixes:
+                _check_name(prefix, 'prefix')
+            spec.append((name, seats, minimum, tuple(prefixes)))
+        if total > MAX_SEATS:
+            raise ValueError(f'the total number of seats must be at most {MAX_SEATS}')
+        return spec
+
+    def _check_caps(self, origin_caps):
+        if not isinstance(origin_caps, dict):
+            raise ValueError('origin_caps must be a dict')
+        known = self._origins()
+        caps = {}
+        for origin, cap in origin_caps.items():
+            if not isinstance(origin, str) or origin not in known:
+                raise ValueError(f'unknown origin {origin!r}')
+            if type(cap) is not int or not 0 <= cap <= MAX_ORIGIN_CAP:
+                raise ValueError(f'origin cap must be an integer from 0 to {MAX_ORIGIN_CAP}')
+            caps[origin] = cap
+        return caps
+
+    def _candidate_rows(self, threshold, prefixes, per_origin):
+        """Best `per_origin[origin]` eligible rows of each origin.
+
+        Eligibility is an effective score of at least `threshold` and an item
+        starting with any prefix (an empty prefix list accepts every item).
+        Only catalog metadata is read, so sealed fragment files may be absent.
+        """
+        if not per_origin:
+            return []
+        sql = ("SELECT l.origin, l.item,"
+               " CASE WHEN r.revision IS NULL THEN l.score ELSE r.score END AS eff"
+               " FROM layout_rows l LEFT JOIN revisions r"
+               " ON r.origin=l.origin AND r.item=l.item"
+               " WHERE (r.revision IS NULL OR r.score IS NOT NULL)"
+               " AND CASE WHEN r.revision IS NULL THEN l.score ELSE r.score END >= ?")
+        args = [threshold]
+        if prefixes:
+            sql += ' AND (' + ' OR '.join('substr(l.item,1,?)=?' for _ in prefixes) + ')'
+            for prefix in prefixes:
+                args.extend((len(prefix), prefix))
+        sql += ' ORDER BY eff DESC, l.origin, l.item'
+        counts, kept = {}, []
+        cursor = self._db.execute(sql, args)
+        while True:
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                break
+            for origin, item, score in batch:
+                limit = per_origin.get(origin, 0)
+                if counts.get(origin, 0) < limit:
+                    counts[origin] = counts.get(origin, 0) + 1
+                    kept.append((origin, item, score))
+        return kept
+
+    def allocate(self, queues, origin_caps):
+        """Plan seat allocation over the effective ranking.
+
+        `queues` is a list of (queue, seats, minimum, prefixes); `origin_caps`
+        maps logical origins to per-origin limits.  Returns, in queue order,
+        ((queue, rows), ...) where rows are (origin, item, score) picks.  The
+        plan is recomputed on every call and reads no sealed fragment file.
+        """
+        self._require_open()
+        spec = self._check_queues(queues)
+        caps = self._check_caps(origin_caps)
+        total_seats = sum(item[1] for item in spec)
+        # No queue can use more than its total seats, and no plan can use more
+        # than an origin's cap, so this many best eligible rows per origin per
+        # queue is a superset of every maximum plan.
+        per_origin = {origin: min(total_seats, cap) for origin, cap in caps.items()
+                      if cap > 0}
+        pool = {}
+        for _, _, minimum, prefixes in spec:
+            for origin, item, score in self._candidate_rows(minimum, prefixes, per_origin):
+                pool.setdefault((origin, item), (origin, item, score))
+        ranked = sorted(pool.values(), key=_sort_key)
+        allows = [[] for _ in ranked]
+        for queue_index, (_, _, minimum, prefixes) in enumerate(spec):
+            for index, (_, item, score) in enumerate(ranked):
+                if score < minimum:
+                    continue
+                if prefixes and not any(item.startswith(prefix) for prefix in prefixes):
+                    continue
+                allows[index].append(queue_index)
+        candidates = [(origin, tuple(allows[index]))
+                      for index, (origin, item, score) in enumerate(ranked) if allows[index]]
+        seats = [item[1] for item in spec]
+        capacity = _max_flow(candidates, seats, caps)
+        if not capacity:
+            return tuple((name, ()) for name, *_ in spec)
+        # Lexicographically smallest rank-index set: take each candidate in
+        # rank order whenever a capacity-respecting completion still exists.
+        chosen = set()
+        for position in range(len(candidates)):
+            if len(chosen) >= capacity:
+                break
+            trial = chosen | {position}
+            if _has_feasible_flow(candidates, seats, caps, trial, None, capacity):
+                chosen = trial
+        # Lexicographically smallest placement: for each input queue in turn,
+        # fill its seats left to right with the best-ranked still-unplaced
+        # chosen row that still leaves every chosen row assignable.  When no
+        # row can occupy the next seat, this queue's remaining seats stay empty
+        # (empty sorts after any row), so we move to the next queue.
+        selected = sorted(chosen)
+        fixed = {}
+        for queue_index, (_, seats_here, _, _) in enumerate(spec):
+            for _ in range(seats_here):
+                placed = None
+                for position in selected:
+                    if position in fixed or queue_index not in candidates[position][1]:
+                        continue
+                    trial = {**fixed, position: queue_index}
+                    if _has_feasible_flow(candidates, seats, caps, chosen, trial, capacity):
+                        placed = position
+                        break
+                if placed is None:
+                    break
+                fixed[placed] = queue_index
+        assignment = [[] for _ in spec]
+        for position, queue_index in fixed.items():
+            origin, item, score = ranked[position]
+            assignment[queue_index].append((origin, item, score))
+        return tuple((name, tuple(sorted(rows, key=_sort_key)))
+                     for (name, *_), rows in zip(spec, assignment))
 
     def _layout(self):
         return self._db.execute(
