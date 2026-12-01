@@ -1,4 +1,5 @@
 """Certify exact global rankings using sealed shard score bounds."""
+import hashlib
 import heapq
 import os
 import sqlite3
@@ -437,6 +438,8 @@ class RankCatalog:
             self._db.execute('CREATE TABLE IF NOT EXISTS revisions (origin TEXT NOT NULL,'
                              ' item TEXT NOT NULL, revision INTEGER NOT NULL,'
                              ' score INTEGER, PRIMARY KEY (origin, item))')
+        # Cached sealed-board commitment; only layout replacement can change it.
+        self._board = None
 
     @classmethod
     def create(cls, path, shards):
@@ -732,6 +735,7 @@ class RankCatalog:
             self._db.executemany('INSERT INTO fragments VALUES (?,?,?,?,?,?)',
                                  [(slot, *entry) for slot, entry in enumerate(entries)])
             self._db.executemany('INSERT INTO layout_rows VALUES (?,?,?,?)', layout_rows)
+        self._board = None
         return tuple(sorted(Path(entry[2]) for entry in current))
 
     def open_cursor(self):
@@ -799,8 +803,508 @@ class RankCatalog:
                              (last[0], last[1], last[2], cursor))
         return Page(tuple(delivered), done)
 
+    def _board_commitment(self):
+        self._require_open()
+        if self._board is None:
+            checkpoint, board_root, entries = _build_board_commitment(self._db)
+            self._board = (checkpoint, board_root, entries)
+        return self._board
+
+    def rank_checkpoint(self):
+        """Return the 64-hex-char SHA-256 commitment of the sealed ranking.
+
+        The commitment covers every logical row (origin, item, score) and is
+        independent of the physical layout, so equivalent re-sharding, retired
+        fragment files and catalog reopenings keep it stable.  Score
+        corrections never alter the sealed commitment.
+        """
+        return self._board_commitment()[0]
+
+    def rank_export(self, origins, count):
+        """Export the top `count` rows over `origins` with an offline proof.
+
+        Returns (rows, proof); rows are (origin, item, score) tuples ordered by
+        (-score, origin, item).  The proof is self-contained bytes of at most
+        24 KiB and discloses no out-of-scope item or score beyond, at most, the
+        first unreturned row of each requested origin.
+        """
+        self._require_open()
+        requested = _check_export_arguments(origins, count)
+        checkpoint, board_root, entries = self._board_commitment()
+        known = set(entries)
+        unknown = [origin for origin in requested if origin not in known]
+        if unknown:
+            raise ValueError(f'unknown origin {unknown[0]!r}')
+        if len(known) > MAX_RANK_ORIGINS:
+            raise ValueError(f'a catalog holds at most {MAX_RANK_ORIGINS} logical origins')
+
+        placeholders = ','.join('?' for _ in requested)
+        rows = tuple(self._db.execute(
+            'SELECT origin,item,score FROM layout_rows WHERE origin IN ('
+            + placeholders + ') ORDER BY score DESC,origin,item LIMIT ?',
+            (*requested, count)).fetchall())
+
+        # The proof layout is canonical in sorted origin order, so an export
+        # does not depend on the order the caller listed the origins.
+        canonical = sorted(requested)
+
+        # Registry authentication paths for the requested origins.
+        registry_order = sorted(entries)
+        registry_leaves = []
+        origin_roots = {}
+        for origin in registry_order:
+            row_count, leaves, _ = entries[origin]
+            origin_root = _merkle_root(leaves, _node_hash, _pad_hash)
+            origin_roots[origin] = origin_root
+            registry_leaves.append(_registry_leaf_hash(origin, row_count, origin_root))
+
+        per_origin = {origin: [] for origin in requested}
+        for row in rows:
+            per_origin[row[0]].append(row)
+
+        raw = bytearray()
+        raw += _PROOF_MAGIC
+        raw += board_root
+        raw.append(len(requested))
+        for origin in canonical:
+            row_count, _, _ = entries[origin]
+            raw += _u16(len(origin.encode('utf-8'))) + origin.encode('utf-8')
+            raw += _u64(row_count)
+            raw += origin_roots[origin]
+            raw += _encode_path(_merkle_path(
+                registry_leaves, registry_order.index(origin),
+                _registry_node_hash, _pad_hash))
+
+        for origin in canonical:
+            mine = per_origin[origin]
+            row_count, leaves, ordered = entries[origin]
+            n_o = len(mine)
+            raw += _u64(n_o)
+            for index, (_, item, score) in enumerate(mine):
+                raw += _u16(len(item.encode('utf-8'))) + item.encode('utf-8')
+                raw += _i64(score)
+                raw += _encode_path(_merkle_path(leaves, index, _node_hash, _pad_hash))
+            if n_o < row_count:
+                # Disclose exactly the first unreturned row of this origin in
+                # board order, authenticated against the same origin tree.
+                b_item, b_score = ordered[n_o]
+                raw.append(1)
+                raw += _u64(n_o + 1)
+                raw += _u16(len(b_item.encode('utf-8'))) + b_item.encode('utf-8')
+                raw += _i64(b_score)
+                raw += _encode_path(_merkle_path(
+                    leaves, n_o, _node_hash, _pad_hash))
+            else:
+                raw.append(0)
+
+        proof = bytes(raw)
+        if len(proof) > MAX_PROOF_BYTES:
+            raise RuntimeError('rank export proof exceeds 24 KiB')
+        return rows, proof
+
     def close(self):
         """Close this catalog object; saved readers stay usable after reopening."""
         if self._db is not None:
             self._db.close()
             self._db = None
+
+
+# --- Sealed ranking checkpoints and offline-verifiable exports -------------
+
+MAX_EXPORT_ORIGINS = 4
+MIN_EXPORT_COUNT = 1
+MAX_EXPORT_COUNT = 8
+MAX_RANK_ORIGINS = 32
+MAX_RANK_ROWS_PER_ORIGIN = MAX_FRAGMENT_ROWS
+MAX_PROOF_BYTES = 24 * 1024
+
+_PROOF_MAGIC = b'RKX1'
+_DOMAIN_BOARD = b'rank-export/v1/board\x00'
+_DOMAIN_LEAF = b'rank-export/v1/leaf\x00'
+_DOMAIN_NODE = b'rank-export/v1/node\x00'
+_DOMAIN_REG_LEAF = b'rank-export/v1/registry-leaf\x00'
+_DOMAIN_REG_NODE = b'rank-export/v1/registry-node\x00'
+_DOMAIN_PAD = b'rank-export/v1/pad\x00'
+
+
+def _sha256(data):
+    return hashlib.sha256(data).digest()
+
+
+def _u64(value):
+    return value.to_bytes(8, 'big')
+
+
+def _i64(value):
+    return value.to_bytes(8, 'big', signed=True)
+
+
+def _u16(value):
+    return value.to_bytes(2, 'big')
+
+
+def _row_leaf_hash(origin, item, score):
+    data = (_DOMAIN_LEAF + _u16(len(origin.encode('utf-8'))) + origin.encode('utf-8')
+            + _u16(len(item.encode('utf-8'))) + item.encode('utf-8') + _i64(score))
+    return _sha256(data)
+
+
+def _node_hash(left, right):
+    return _sha256(_DOMAIN_NODE + left + right)
+
+
+def _pad_hash(depth):
+    # Deterministic, domain-separated padding so empty slots never collide
+    # with real leaves or internal nodes.
+    return _sha256(_DOMAIN_PAD + _u64(depth))
+
+
+def _registry_leaf_hash(origin, row_count, origin_root):
+    data = (_DOMAIN_REG_LEAF + _u16(len(origin.encode('utf-8')))
+            + origin.encode('utf-8') + _u64(row_count) + origin_root)
+    return _sha256(data)
+
+
+def _registry_node_hash(left, right):
+    return _sha256(_DOMAIN_REG_NODE + left + right)
+
+
+def _merkle_root(leaf_hashes, node_hash, pad_hash):
+    """Root of a fixed-shape Merkle tree padded to a power of two."""
+    if not leaf_hashes:
+        raise ValueError('cannot build an empty Merkle tree')
+    level = list(leaf_hashes)
+    depth = 0
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(pad_hash(depth))
+        level = [node_hash(level[index], level[index + 1])
+                 for index in range(0, len(level), 2)]
+        depth += 1
+    return level[0]
+
+
+def _merkle_path(leaf_hashes, index, node_hash, pad_hash):
+    """Sibling hashes from the leaf up to the root, with their sides."""
+    level = list(leaf_hashes)
+    depth = 0
+    path = []
+    position = index
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(pad_hash(depth))
+        if position % 2:
+            path.append((level[position - 1], 1))
+        else:
+            path.append((level[position + 1], 0))
+        level = [node_hash(level[slot], level[slot + 1])
+                 for slot in range(0, len(level), 2)]
+        position //= 2
+        depth += 1
+    return path
+
+
+def _walk_merkle_path(leaf_hash, path, node_hash, pad_hash):
+    """Recompute a root from a leaf and an authentication path."""
+    digest = leaf_hash
+    for sibling, side in path:
+        if side:
+            digest = node_hash(sibling, digest)
+        else:
+            digest = node_hash(digest, sibling)
+    return digest
+
+
+def _path_index(path):
+    """Recover a leaf's zero-based tree index from a bottom-up path.
+
+    Each side bit is one binary digit of the index: a right child carries 1,
+    a left child 0, read from the least significant bit upward.
+    """
+    index = 0
+    for depth, (_, side) in enumerate(path):
+        index |= side << depth
+    return index
+
+
+def _encode_path(path):
+    raw = bytearray()
+    if len(path) > 16:
+        raise ValueError('Merkle path too deep')
+    raw.append(len(path))
+    for sibling, side in path:
+        raw += sibling + bytes((side,))
+    return bytes(raw)
+
+
+class _ProofReader:
+    """Strict binary reader: every field is bounds-checked and the whole
+    proof must be consumed exactly once."""
+
+    def __init__(self, data):
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError('proof must be bytes')
+        self.data = bytes(data)
+        self.offset = 0
+
+    def take(self, size):
+        if size < 0 or self.offset + size > len(self.data):
+            raise ValueError('truncated proof')
+        chunk = self.data[self.offset:self.offset + size]
+        self.offset += size
+        return chunk
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return int.from_bytes(self.take(2), 'big')
+
+    def u64(self):
+        return int.from_bytes(self.take(8), 'big')
+
+    def i64(self):
+        return int.from_bytes(self.take(8), 'big', signed=True)
+
+    def text(self):
+        length = self.u16()
+        if not length:
+            raise ValueError('empty name in proof')
+        raw = self.take(length)
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise ValueError('invalid UTF-8 in proof') from None
+
+    def path(self):
+        depth = self.byte()
+        if not 0 <= depth <= 16:
+            raise ValueError('bad Merkle path depth')
+        steps = []
+        for _ in range(depth):
+            sibling = self.take(32)
+            side = self.byte()
+            if side not in (0, 1):
+                raise ValueError('bad path side bit')
+            steps.append((sibling, side))
+        return steps
+
+    def exhausted(self):
+        return self.offset == len(self.data)
+
+
+def _check_export_arguments(origins, count):
+    if not isinstance(origins, (list, tuple)):
+        raise ValueError('origins must be a list or tuple')
+    if not 1 <= len(origins) <= MAX_EXPORT_ORIGINS:
+        raise ValueError(f'origins must hold between 1 and {MAX_EXPORT_ORIGINS} entries')
+    requested = []
+    seen = set()
+    for origin in origins:
+        if not isinstance(origin, str):
+            raise ValueError('every origin must be a string')
+        if origin in seen:
+            raise ValueError('origins must be distinct')
+        seen.add(origin)
+        requested.append(origin)
+    if type(count) is not int or not MIN_EXPORT_COUNT <= count <= MAX_EXPORT_COUNT:
+        raise ValueError(f'count must be an integer from {MIN_EXPORT_COUNT} to {MAX_EXPORT_COUNT}')
+    return requested
+
+
+def _build_board_commitment(catalog_db):
+    """Build the checkpoint material from the sealed logical rows.
+
+    Returns (checkpoint_hex, board_root, entries) where entries maps each
+    origin to (row_count, leaves_in_rank_order).  The checkpoint depends only
+    on the logical (origin, item, score) rows, so equivalent re-layouts,
+    retired files and reopenings leave it unchanged; score corrections live in
+    a separate table and never enter this commitment.
+    """
+    per_origin = {}
+    for origin, item, score in catalog_db.execute(
+            'SELECT origin,item,score FROM layout_rows ORDER BY score DESC,origin,item'):
+        per_origin.setdefault(origin, []).append((item, score))
+    if not per_origin:
+        raise ValueError('catalog has no sealed ranking rows')
+    entries = {}
+    registry_leaves = []
+    for origin in sorted(per_origin):
+        ordered = per_origin[origin]
+        leaves = [_row_leaf_hash(origin, item, score) for item, score in ordered]
+        origin_root = _merkle_root(leaves, _node_hash, _pad_hash)
+        entries[origin] = (len(leaves), leaves, ordered)
+        registry_leaves.append(_registry_leaf_hash(origin, len(leaves), origin_root))
+    board_root = _merkle_root(registry_leaves, _registry_node_hash, _pad_hash)
+    checkpoint = _sha256(_DOMAIN_BOARD + board_root).hex()
+    return checkpoint, board_root, entries
+
+
+def verify_rank_export(checkpoint, origins, count, rows, proof):
+    """Offline verification of a rank export against a trusted checkpoint.
+
+    Returns True only when the rows are members of the sealed ranking bound by
+    `checkpoint`, appear in the exact logical board order, and form a complete
+    top-`count` slice over the requested origins (or provably exhaust them).
+    Every malformed, tampered, truncated, overlong or re-contextualized proof
+    returns False instead of raising.
+    """
+    try:
+        if not isinstance(checkpoint, str) or len(checkpoint) != 64:
+            return False
+        try:
+            int(checkpoint, 16)
+        except ValueError:
+            return False
+        if checkpoint != checkpoint.lower():
+            return False
+        if not isinstance(rows, (list, tuple)):
+            return False
+        if not isinstance(proof, (bytes, bytearray)) or len(proof) > MAX_PROOF_BYTES:
+            return False
+        try:
+            requested = _check_export_arguments(origins, count)
+        except ValueError:
+            return False
+
+        parsed_rows = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                return False
+            origin, item, score = row
+            if not isinstance(origin, str) or not isinstance(item, str):
+                return False
+            if type(score) is not int or not MIN_SCORE <= score <= MAX_SCORE:
+                return False
+            if not 1 <= len(origin.encode('utf-8')) <= MAX_NAME_BYTES:
+                return False
+            if not 1 <= len(item.encode('utf-8')) <= MAX_NAME_BYTES:
+                return False
+            parsed_rows.append((origin, item, score))
+
+        reader = _ProofReader(proof)
+        if reader.take(len(_PROOF_MAGIC)) != _PROOF_MAGIC:
+            return False
+        board_root = reader.take(32)
+        if _sha256(_DOMAIN_BOARD + board_root).hex() != checkpoint:
+            return False
+        m = reader.byte()
+        if m != len(requested):
+            return False
+
+        # Block 1: registry membership for every requested origin. Entries are
+        # canonical in sorted origin order.
+        canonical = sorted(requested)
+        registry_info = {}
+        for expected_origin in canonical:
+            origin = reader.text()
+            if origin != expected_origin:
+                return False
+            row_count = reader.u64()
+            if not 1 <= row_count <= MAX_RANK_ROWS_PER_ORIGIN:
+                return False
+            origin_root = reader.take(32)
+            reg_path = reader.path()
+            leaf_hash = _registry_leaf_hash(origin, row_count, origin_root)
+            if _walk_merkle_path(leaf_hash, reg_path, _registry_node_hash,
+                                 _pad_hash) != board_root:
+                return False
+            registry_info[origin] = (row_count, origin_root)
+
+        # Block 2: returned rows and the optional boundary row per origin.
+        group = {origin: [] for origin in requested}
+        boundary = {}
+        total = 0
+        for origin in canonical:
+            row_count, origin_root = registry_info[origin]
+            n_o = reader.u64()
+            if n_o > row_count or n_o > count:
+                return False
+            positions = []
+            for position in range(n_o):
+                item = reader.text()
+                score = reader.i64()
+                if not MIN_SCORE <= score <= MAX_SCORE:
+                    return False
+                row_path = reader.path()
+                if _walk_merkle_path(_row_leaf_hash(origin, item, score), row_path,
+                                     _node_hash, _pad_hash) != origin_root:
+                    return False
+                # The path side bits pin the row to this exact tree index, so
+                # the per-origin sequence is cryptographically a prefix.
+                if _path_index(row_path) != position:
+                    return False
+                positions.append((item, score))
+            group[origin] = positions
+            total += n_o
+
+            flag = reader.byte()
+            if flag not in (0, 1):
+                return False
+            if flag:
+                if n_o >= row_count:
+                    return False
+                b_position = reader.u64()
+                if b_position != n_o + 1:
+                    return False
+                b_item = reader.text()
+                b_score = reader.i64()
+                if not MIN_SCORE <= b_score <= MAX_SCORE:
+                    return False
+                b_path = reader.path()
+                if _walk_merkle_path(_row_leaf_hash(origin, b_item, b_score), b_path,
+                                     _node_hash, _pad_hash) != origin_root:
+                    return False
+                # The disclosed row must be exactly the first unreturned row
+                # of this origin, not an arbitrary later row.
+                if _path_index(b_path) != n_o:
+                    return False
+                boundary[origin] = (b_item, b_score)
+            else:
+                if n_o != row_count:
+                    return False
+        if not reader.exhausted():
+            return False
+        if total > count:
+            return False
+
+        # The delivered rows must be exactly the rows reconstructed from the
+        # proof, grouped per origin and ordered by the board key.
+        expected = []
+        for origin in canonical:
+            for item, score in group[origin]:
+                expected.append((origin, item, score))
+        expected.sort(key=_sort_key)
+        if tuple(expected) != tuple(parsed_rows):
+            return False
+        if len(expected) != len(set(expected)):
+            return False
+
+        # Per-origin sequences are contiguous board-order prefixes; the
+        # boundary rows prove nothing earlier was skipped.
+        for origin in canonical:
+            sequence = group[origin]
+            if sequence != sorted(sequence, key=lambda pair: (-pair[1], pair[0])):
+                return False
+            if origin in boundary and sequence:
+                b_item, b_score = boundary[origin]
+                if _sort_key((origin, b_item, b_score)) <= _sort_key(
+                        (origin, sequence[-1][0], sequence[-1][1])):
+                    return False
+
+        # Completeness of the merged slice: a short return is only valid when
+        # every requested origin is exhausted; otherwise each origin that
+        # still holds rows must expose one sitting after the cutoff.
+        if len(expected) < count:
+            if boundary:
+                return False
+        else:
+            if not expected:
+                return False
+            cutoff = _sort_key(expected[-1])
+            for origin, (b_item, b_score) in boundary.items():
+                if _sort_key((origin, b_item, b_score)) <= cutoff:
+                    return False
+        return True
+    except Exception:
+        return False

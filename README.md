@@ -92,6 +92,48 @@ catalog.close()
 
 Because `allocate` is a plan query, call it again after every correction; the caller is responsible for actually dispatching the returned rows.
 
+# Offline-auditable sealed ranking exports
+
+`catalog.rank_checkpoint()` returns the SHA-256 commitment of the whole sealed ranking as 64 lowercase hex characters. The commitment binds every logical row `(origin, item, score)` of every origin and is computed only from the catalog's verified sealed facts, so equivalent re-sharding (`replace`), retired fragment files, closing and reopening leave it unchanged. Score corrections affect only seat allocation; the checkpoint and the export ranking always use the original sealed scores. Distribute the checkpoint through your own trusted channel — the audit side must compare against that digest, never against a value bundled with a response.
+
+`catalog.rank_export(origins, count)` returns `(rows, proof)`: the first `count` logical rows over the requested origins merged by `(-score, origin, item)` (fewer if the origins run out), plus a self-contained binary proof of at most 24 KiB. `origins` is a list or tuple of 1–4 distinct registered origins; `count` is an integer from 1 to 8 (booleans are rejected); anything else raises `ValueError`.
+
+`verify_rank_export(checkpoint, origins, count, rows, proof)` runs fully offline: in a fresh process it needs only these five arguments — no catalog database, fragment files, network or publisher cache. It returns `True` only when the proof binds to `checkpoint`, every delivered row is a sealed-board member, the rows follow the exact logical order including full-key tie handling, and the slice is complete relative to this request. A short return passes only when every requested origin is provably exhausted; otherwise the proof must show, per origin, the first board row that was not returned sitting past the cutoff. Tampering, unknown origins, malformed or truncated proofs, unconsumed trailing bytes, proofs over 24 KiB, and a genuine proof replayed against a different request all return `False`.
+
+The proof discloses only: the board commitment and the registry entries (origin names and sealed row counts) of the requested origins, the returned rows themselves, and at most one extra row per requested origin — exactly its first unreturned row in board order, needed to prove the cut. Every other value appears solely as SHA-256 hashes inside Merkle authentication paths; no out-of-scope item or score is stored, even reversibly.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from ranking import RankCatalog, seal, verify_rank_export
+
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    north = seal(root / 'north.db', [('alpha', 100), ('zed', 91)])
+    west = seal(root / 'west.db', [('beta', 100), ('gamma', 90)])
+    catalog = RankCatalog.create(root / 'catalog.db', [north, west])
+
+    # 1. Publish: the checkpoint travels to the auditor out of band.
+    checkpoint = catalog.rank_checkpoint()
+
+    # 2. Export: the distribution node answers a work order.
+    rows, proof = catalog.rank_export(['west.db', 'north.db'], 2)
+    assert rows == (('north.db', 'alpha', 100), ('west.db', 'beta', 100))
+    assert len(proof) <= 24 * 1024
+    # A real single-origin export exists and verifies on its own...
+    single_rows, single_proof = catalog.rank_export(['west.db'], 2)
+    assert verify_rank_export(checkpoint, ['west.db'], 2,
+                              single_rows, single_proof)
+    catalog.close()
+
+# 3. Offline audit, anywhere: only the five parameters are required.
+assert verify_rank_export(checkpoint, ['west.db', 'north.db'], 2, rows, proof)
+
+# ...but it cannot answer the two-origin work order.
+assert not verify_rank_export(checkpoint, ['west.db', 'north.db'], 2,
+                              single_rows, single_proof)
+```
+
 Python 3.9+ and the standard library. Run on a local filesystem supporting hard links.
 
 ```sh
