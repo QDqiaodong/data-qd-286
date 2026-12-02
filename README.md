@@ -44,6 +44,62 @@ catalog.close()
 .venv/bin/python -B demo_catalog.py
 ```
 
+# Rolling repack under a one-shard spare capacity
+
+`catalog.begin_repack(targets)` registers a rolling regrouping without writing any row file. `targets` is 1–32 `(path, identities)` entries; each target path is absolute, unused and distinct from the catalog database and the current shard paths (basenames distinct too), each target holds 1–4096 `(origin, item)` identities under the same name rules, and the identity sets partition the current sealed board exactly (each identity once). Any invalid plan, an existing unfinished plan, or a path conflict raises `ValueError` and leaves the old state and files untouched; while a plan is active the legacy `replace` also raises `ValueError`. The plan is stored in the catalog database, so `close()`/reopen continues it.
+
+`catalog.repack_step()` returns a `RepackResult(retire, done, fragments)` (a named tuple with those attributes). Each call creates or updates at most one physical row SQLite file and never deletes files itself. `retire` is the sorted tuple of absolute paths that still exist and are now safe for the operator to delete — every row in them has another read-and-verified physical copy outside the batch; files left undeleted are listed again on later steps. The operator may delete a batch in any order and may reclaim between calls; while an authorized file is still on disk, the step just repeats `retire` and never writes past the volume budget. A missing required source raises `RankingUnavailable` naming the blocked operation's shard basename; the plan and every reader position are preserved, and restoring the file lets the same step continue. `done=True` is returned only after every target is a complete `read_fragment`-readable `Fragment` and all old/relay files are actually reclaimed; then `fragments` holds the target descriptors in `begin_repack` input order. Calling `repack_step()` with no plan raises `ValueError`.
+
+The migration keeps physical row-copy occupancy at or below `N + M` (`N` sealed rows, `M` the largest existing-shard/target file): for every nonempty intersection of a current source slot and a target it writes one small relay `fragment_rows` cell (at most 32×32 = 1024 relay files, each ≤ 4096 rows, in a `.repack-<token>` work directory on the catalog volume), retires each source once its cells are verified, assembles each target from its cells, and retires that target's cells. With prompt reclamation every legal plan finishes in at most 1057 steps. Moved values are always read from current physical copies and identity plus every row (tails included) is verified; catalog rows only position and cross-check.
+
+Paging keeps the sealed board semantics unchanged during a repack: `next_page` still derives each page, tie order, `done` and cursor progress from `layout_rows`, and every delivered row comes from one successful real file read on that page. When a row has several verified physical copies (the published shards plus the relay/target copies), a temporarily unreadable one is skipped and another copy supplies the exact row once; the existing `read` callback sees every real attempt — at most one request per physical file per page, each with `after` equal to the reader's logical position and `limit = count + 1`. If all copies of a page row fail, `RankingUnavailable` names a physical file actually attempted and the reader does not advance.
+
+`demo_repack.py` runs the acceptance fixture end to end — a.db `alto:100, ash:90`, b.db `bell:99, birch:90`, targets x.db (`a.db/alto`, `b.db/bell`) and y.db (`a.db/ash`, `b.db/birch`) — rejecting a tail-dropping plan, surviving the move-away outage, recording the six-slot peak, failing over a paging reader from a broken first copy to the relay copy, deleting the retired shard, reopening, continuing the reader, and finishing with the exact final contents and unchanged checkpoint:
+
+```sh
+python3 -B demo_repack.py
+python3 -B test_rank_repack.py -v
+```
+
+A compact call pattern:
+
+```python
+from pathlib import Path
+from ranking import RankCatalog, RankingUnavailable, seal
+
+root = Path('repack-run').resolve()   # begin_repack takes absolute target paths
+root.mkdir(exist_ok=True)
+a = seal(root / 'a.db', [('alto', 100), ('ash', 90)])
+b = seal(root / 'b.db', [('bell', 99), ('birch', 90)])
+catalog = RankCatalog.create(root / 'catalog.db', [a, b])
+checkpoint = catalog.rank_checkpoint()
+
+catalog.begin_repack([
+    (root / 'x.db', [('a.db', 'alto'), ('b.db', 'bell')]),
+    (root / 'y.db', [('a.db', 'ash'), ('b.db', 'birch')]),
+])
+cursor = catalog.open_cursor()
+while True:
+    try:
+        result = catalog.repack_step()
+    except RankingUnavailable as error:
+        # Restore the named missing source file and retry the same step.
+        raise
+    for old_path in result.retire:      # only paths authorized by this result
+        old_path.unlink()               # operator reclaims between calls
+    if result.done:
+        break
+catalog.close()
+
+catalog = RankCatalog(root / 'catalog.db')   # plan/commitment survive reopen
+while True:
+    page = catalog.next_page(cursor, 2)      # continues after the delivered row
+    print(page.rows, page.done)
+    if page.done:
+        break
+assert catalog.rank_checkpoint() == checkpoint
+```
+
 # Score corrections and seat allocation
 
 Scorers submit corrections with `catalog.apply_scores(changes)`, where `changes` holds 1–256 `(origin, item, revision, score)` tuples. `revision` is a positive 64-bit integer and starts at 0 for the sealed row; `score` is a signed 64-bit integer, or `None` to withdraw the task. Each task keeps its own maximum revision: a higher revision replaces the current value (including withdraw/reinstate), a lower one is ignored, and the same revision with a different value raises `ScoreConflict` carrying `origin`, `item`, `revision`. Same revision and same value is a harmless replay. The batch is all-or-nothing; shape, range or unknown-identity problems raise `ValueError` before anything is stored, and the return value counts only the tasks whose revision actually advanced. Withdrawn tasks keep their revision, so a late older correction cannot revive them after the catalog is reopened.

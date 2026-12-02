@@ -3,11 +3,13 @@ import hashlib
 import heapq
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 
 class RankingUnavailable(Exception):
@@ -120,6 +122,21 @@ class Page:
     done: bool
 
 
+class RepackResult(NamedTuple):
+    """Outcome of one rolling repack step.
+
+    ``retire`` lists absolute paths that still exist and are safe to delete
+    (every row in them has another verified physical copy outside the list),
+    sorted by path.  ``done`` is true only when every target is a complete
+    readable fragment and all old/transit files have been reclaimed; then
+    ``fragments`` holds the target descriptors in ``begin_repack`` input order.
+    """
+
+    retire: tuple
+    done: bool
+    fragments: tuple
+
+
 MAX_LAYOUT_FRAGMENTS = 32
 MAX_FRAGMENT_ROWS = 4096
 MAX_OPEN_CURSORS = 16
@@ -131,6 +148,9 @@ MAX_QUEUES = 6
 MAX_SEATS = 16
 MAX_PREFIXES = 8
 MAX_ORIGIN_CAP = 16
+MAX_REPACK_TARGETS = 32
+MAX_REPACK_TRANSIT_FILES = 1024
+REPACK_WORKDIR_PREFIX = '.repack-'
 
 
 def _check_name(value, field):
@@ -423,6 +443,7 @@ class RankCatalog:
         if not path.is_file():
             raise ValueError(f'no catalog database at {path}')
         self.path = path
+        self._lock = threading.RLock()
         self._db = sqlite3.connect(str(path))
         try:
             version, = self._db.execute("SELECT value FROM meta WHERE key='version'").fetchone()
@@ -438,8 +459,36 @@ class RankCatalog:
             self._db.execute('CREATE TABLE IF NOT EXISTS revisions (origin TEXT NOT NULL,'
                              ' item TEXT NOT NULL, revision INTEGER NOT NULL,'
                              ' score INTEGER, PRIMARY KEY (origin, item))')
+            self._create_repack_schema()
         # Cached sealed-board commitment; only layout replacement can change it.
         self._board = None
+
+    def _create_repack_schema(self):
+        """Persistent rolling-repack plan state (catalog metadata only)."""
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_plan ('
+            'id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL,'
+            ' workdir TEXT NOT NULL, status TEXT NOT NULL)')
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_targets ('
+            'slot INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, nrows INTEGER NOT NULL)')
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_target_rows ('
+            'target_slot INTEGER NOT NULL, origin TEXT NOT NULL, item TEXT NOT NULL,'
+            ' score INTEGER NOT NULL, PRIMARY KEY (target_slot, origin, item))')
+        # One relay cell per (current source slot, target slot) intersection;
+        # its transit file holds exactly the rows of that intersection.
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_cells ('
+            'source_slot INTEGER NOT NULL, target_slot INTEGER NOT NULL,'
+            ' path TEXT NOT NULL UNIQUE, PRIMARY KEY (source_slot, target_slot))')
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_files ('
+            'file_id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL,'
+            ' path TEXT NOT NULL UNIQUE, identity TEXT NOT NULL, nrows INTEGER NOT NULL,'
+            ' target_slot INTEGER, cell_source_slot INTEGER, cell_target_slot INTEGER)')
+        self._db.execute(
+            'CREATE TABLE IF NOT EXISTS repack_retire (path TEXT PRIMARY KEY)')
 
     @classmethod
     def create(cls, path, shards):
@@ -704,6 +753,13 @@ class RankCatalog:
         full and checked against their descriptors before anything changes.
         """
         self._require_open()
+        with self._lock:
+            if self._active_repack() is not None:
+                raise ValueError('a rolling repack plan is in progress; finish or '
+                                 'abandon it before calling replace')
+            return self._replace_locked(fragments)
+
+    def _replace_locked(self, fragments):
         fragments = tuple(fragments)
         for fragment in fragments:
             if not isinstance(fragment, (Shard, Fragment)):
@@ -738,6 +794,452 @@ class RankCatalog:
         self._board = None
         return tuple(sorted(Path(entry[2]) for entry in current))
 
+    # --- Rolling repack -----------------------------------------------------
+
+    def _active_repack(self):
+        """Return the active plan row (token, workdir, status) or None."""
+        row = self._db.execute(
+            'SELECT token, workdir, status FROM repack_plan WHERE id = 1').fetchone()
+        if row is None or row[2] != 'active':
+            return None
+        return row
+
+    @staticmethod
+    def _sorted_paths(paths):
+        return tuple(sorted((Path(p) for p in paths), key=lambda p: str(p)))
+
+    def _existing_retire_paths(self):
+        """Authorized retire paths that are still present on the volume."""
+        rows = self._db.execute('SELECT path FROM repack_retire').fetchall()
+        return self._sorted_paths(
+            row[0] for row in rows if Path(row[0]).exists() or Path(row[0]).is_symlink())
+
+    def begin_repack(self, targets):
+        """Register a rolling regrouping plan without touching any row file.
+
+        ``targets`` is 1..32 ``(path, identities)`` entries; the identity
+        sets must partition the current sealed board exactly.  All validation
+        happens before the plan is persisted, so an invalid call leaves the
+        catalog and every file untouched.  A persisted plan survives
+        close/reopen and is continued by :meth:`repack_step`.
+        """
+        self._require_open()
+        with self._lock:
+            if not isinstance(targets, (list, tuple)):
+                raise ValueError('targets must be a list or tuple')
+            if not 1 <= len(targets) <= MAX_REPACK_TARGETS:
+                raise ValueError(f'targets must hold between 1 and {MAX_REPACK_TARGETS} entries')
+            if self._active_repack() is not None:
+                raise ValueError('a repack plan is already in progress')
+
+            board = self._db.execute(
+                'SELECT origin,item,score,slot FROM layout_rows').fetchall()
+            board_map = {(origin, item): score for origin, item, score, _ in board}
+            board_slot = {(origin, item): slot for origin, item, _, slot in board}
+            board_ids = set(board_map)
+
+            parsed = []
+            seen_paths, seen_names = set(), set()
+            all_identities = []
+            for slot, entry in enumerate(targets):
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    raise ValueError('each target must be (path, identities)')
+                raw_path, identities = entry
+                if isinstance(raw_path, bytes) or not isinstance(
+                        raw_path, (str, os.PathLike)):
+                    raise ValueError('target path must be a string or path-like')
+                try:
+                    path = Path(raw_path)
+                except (TypeError, ValueError):
+                    raise ValueError(f'invalid target path {raw_path!r}') from None
+                if not path.is_absolute():
+                    raise ValueError('target path must be absolute')
+                path = path.absolute()
+                if path in seen_paths:
+                    raise ValueError('target paths must be distinct')
+                if path.name in seen_names:
+                    raise ValueError('target basenames must be distinct')
+                seen_paths.add(path)
+                seen_names.add(path.name)
+                if not isinstance(identities, (list, tuple)):
+                    raise ValueError('target identities must be a list or tuple')
+                if not 1 <= len(identities) <= MAX_FRAGMENT_ROWS:
+                    raise ValueError(
+                        f'each target holds between 1 and {MAX_FRAGMENT_ROWS} identities')
+                ids = []
+                for identity in identities:
+                    if not isinstance(identity, (list, tuple)) or len(identity) != 2:
+                        raise ValueError('each identity must be (origin, item)')
+                    origin, item = identity
+                    _check_name(origin, 'origin')
+                    _check_name(item, 'item')
+                    key = (origin, item)
+                    ids.append(key)
+                    all_identities.append(key)
+                parsed.append((slot, path, ids))
+
+            if len(all_identities) != len(set(all_identities)):
+                raise ValueError('each identity must appear exactly once across all targets')
+            if set(all_identities) != board_ids:
+                missing = sorted(board_ids - set(all_identities))
+                extra = sorted(set(all_identities) - board_ids)
+                raise ValueError(
+                    'target identities must cover the sealed board exactly '
+                    f'(missing={missing[:3]}, extra={extra[:3]})')
+
+            catalog_path = self.path
+            current_entries = self._layout()
+            current_paths = [Path(entry[2]).absolute() for entry in current_entries]
+            current_names = {p.name for p in current_paths}
+            for _slot, path, _ids in parsed:
+                if path == catalog_path:
+                    raise ValueError('target path must differ from the catalog database')
+                if path in current_paths or path.name in current_names:
+                    raise ValueError('target path must differ from the current shard paths')
+                if path.exists() or path.is_symlink():
+                    raise ValueError(f'target path is already occupied: {path}')
+                if not path.parent.is_dir():
+                    raise ValueError(f'target parent directory does not exist: {path.parent}')
+
+            token = uuid.uuid4().hex
+            workdir = self.path.parent / f'{REPACK_WORKDIR_PREFIX}{token}'
+            with self._db:
+                self._db.execute(
+                    'INSERT INTO repack_plan(id, token, workdir, status) VALUES (1, ?, ?, ?)',
+                    (token, str(workdir), 'active'))
+                for slot, path, ids in parsed:
+                    self._db.execute(
+                        'INSERT INTO repack_targets(slot, path, nrows) VALUES (?, ?, ?)',
+                        (slot, str(path), len(ids)))
+                    self._db.executemany(
+                        'INSERT INTO repack_target_rows(target_slot, origin, item, score) '
+                        'VALUES (?, ?, ?, ?)',
+                        [(slot, origin, item, board_map[(origin, item)]) for origin, item in ids])
+                # The rolling relay uses one transit file per nonempty
+                # (current-source slot, target slot) intersection.  There are at
+                # most 32 * 32 = 1024 such cells, each at most M <= 4096 rows.
+                cell_pairs = {}
+                for slot, _path, ids in parsed:
+                    for identity in ids:
+                        source_slot = board_slot[identity]
+                        cell_pairs[(source_slot, slot)] = (
+                            workdir / f'cell-s{source_slot}-t{slot}.db')
+                for (source_slot, target_slot), cell_path in sorted(cell_pairs.items()):
+                    self._db.execute(
+                        'INSERT INTO repack_cells(source_slot, target_slot, path) '
+                        'VALUES (?, ?, ?)',
+                        (source_slot, target_slot, str(cell_path)))
+        return None
+
+    def repack_step(self):
+        """Move one relay file forward and return the reclaim/done receipt.
+
+        Each successful call creates or updates at most one physical row
+        SQLite file and never deletes files itself.  Authorized-but-still
+        present retire paths are re-listed until the operator reclaims them;
+        a missing required source raises :class:`RankingUnavailable` without
+        advancing the plan.
+        """
+        self._require_open()
+        with self._lock:
+            plan = self._active_repack()
+            if plan is None:
+                raise ValueError('no repack plan is in progress')
+            # While authorized files still occupy the volume, only repeat the
+            # retire list: never write first and delete later past the budget.
+            pending = self._existing_retire_paths()
+            if pending:
+                return RepackResult(pending, False, ())
+            if self._all_targets_built():
+                return self._finalize_repack()
+            return self._advance_repack()
+
+    def _all_targets_built(self):
+        total = self._db.execute('SELECT COUNT(*) FROM repack_targets').fetchone()[0]
+        built = self._db.execute(
+            "SELECT COUNT(*) FROM repack_targets t WHERE EXISTS ("
+            "SELECT 1 FROM repack_files f WHERE f.role='target' AND f.target_slot=t.slot)"
+        ).fetchone()[0]
+        return total > 0 and built == total
+
+    def _repack_budget(self):
+        n_rows = self._db.execute('SELECT COUNT(*) FROM layout_rows').fetchone()[0]
+        source_sizes = [entry[5] for entry in self._layout()]
+        target_sizes = [row[1] for row in self._db.execute(
+            'SELECT slot, nrows FROM repack_targets')]
+        max_file = max(source_sizes + target_sizes)
+        return n_rows, n_rows + max_file
+
+    def _repack_copy_row_total(self):
+        """Actual physical row copies on disk, counting a shared inode once."""
+        inodes = {}
+        for entry in self._layout():
+            path = Path(entry[2])
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            key = (stat.st_dev, stat.st_ino)
+            inodes.setdefault(key, entry[5])
+        for path_s, nrows in self._db.execute('SELECT path, nrows FROM repack_files'):
+            path = Path(path_s)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            key = (stat.st_dev, stat.st_ino)
+            inodes.setdefault(key, nrows)
+        return sum(inodes.values())
+
+    def _publish_repack_file(self, path, rows):
+        """Publish a repack row file, adopting a complete earlier attempt.
+
+        Returns ``(Fragment, verified_rows)``; the file is always re-read in
+        full through the identity/manifest check before it is trusted.
+        """
+        path = Path(path)
+        if path.exists() or path.is_symlink():
+            try:
+                uri = path.as_uri() + '?mode=ro'
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    meta = db.execute('SELECT identity, rows FROM manifest').fetchone()
+            except sqlite3.DatabaseError:
+                meta = None
+            if meta is None:
+                raise RankingUnavailable(path.name)
+            fragment = Fragment(path, meta[0], meta[1])
+        else:
+            fragment = seal_fragment(path, rows)
+        verified = read_fragment(fragment, None, MAX_FRAGMENT_ROWS + 1)
+        if len(verified) > MAX_FRAGMENT_ROWS:
+            raise ValueError(f'repack file {path.name} holds more than 4096 rows')
+        return fragment, verified
+
+    def _verify_source_slot(self, source_slot, descriptor):
+        """Full physical read of one current layout source against catalog."""
+        rows = read_fragment(descriptor, None, MAX_FRAGMENT_ROWS + 1)
+        if len(rows) > MAX_FRAGMENT_ROWS:
+            raise ValueError(f'shard {Path(descriptor.path).name} holds more than 4096 rows')
+        physical = {(origin, item): score for origin, item, score in rows}
+        catalog = {(origin, item): score
+                   for origin, item, score in self._db.execute(
+                       'SELECT origin, item, score FROM layout_rows WHERE slot=?',
+                       (source_slot,))}
+        if physical != catalog:
+            # The readable file is not the verified sealed copy (identity or
+            # full values differ); the blocked operation names its basename.
+            raise RankingUnavailable(Path(descriptor.path).name)
+        return rows
+
+    def _cell_expected_rows(self, source_slot, target_slot):
+        return [(origin, item, score) for origin, item, score in self._db.execute(
+            'SELECT t.origin, t.item, t.score FROM repack_target_rows t '
+            'JOIN layout_rows l ON l.origin = t.origin AND l.item = t.item '
+            'WHERE l.slot = ? AND t.target_slot = ? '
+            'ORDER BY t.score DESC, t.origin, t.item',
+            (source_slot, target_slot))]
+
+    def _advance_repack(self):
+        unbuilt_cells = self._db.execute(
+            'SELECT c.source_slot, c.target_slot, c.path FROM repack_cells c '
+            'WHERE NOT EXISTS (SELECT 1 FROM repack_files f WHERE f.path = c.path) '
+            'ORDER BY c.source_slot, c.target_slot').fetchall()
+        if unbuilt_cells:
+            return self._advance_cell(unbuilt_cells[0])
+        return self._advance_target()
+
+    def _advance_cell(self, action):
+        source_slot, target_slot, cell_path_s = action
+        cell_path = Path(cell_path_s)
+        entries = self._layout()
+        descriptor = _descriptor(entries[source_slot])
+        # Moved values are read from the current physical source copy; the
+        # catalog rows only tell us which identities belong to this cell and
+        # provide the expected full values for verification.
+        source_rows = self._verify_source_slot(source_slot, descriptor)
+        expected = self._cell_expected_rows(source_slot, target_slot)
+        wanted_ids = {(origin, item) for origin, item, _ in expected}
+        cell_rows = [row for row in source_rows if (row[0], row[1]) in wanted_ids]
+        if { (o, i) for o, i, _ in cell_rows } != wanted_ids:
+            raise RankingUnavailable(Path(descriptor.path).name)
+
+        _n_total, budget = self._repack_budget()
+        if self._repack_copy_row_total() + len(cell_rows) > budget:
+            # The cell-relay schedule never reaches this with prompt
+            # reclamation; refuse to exceed the volume row-copy budget.
+            raise RuntimeError('rolling repack capacity budget exceeded')
+
+        # The relay workspace lives on the catalog's volume and is created
+        # only now, after the source copy has been read and verified.
+        cell_path.parent.mkdir(parents=True, exist_ok=True)
+        fragment, verified = self._publish_repack_file(cell_path, cell_rows)
+        verified_map = {(o, i): s for o, i, s in verified}
+        if verified_map != {(o, i): s for o, i, s in expected}:
+            raise RankingUnavailable(cell_path.name)
+        transit_count = self._db.execute(
+            "SELECT COUNT(*) FROM repack_files WHERE role='transit'").fetchone()[0]
+        if transit_count >= MAX_REPACK_TRANSIT_FILES:
+            raise ValueError('a repack plan uses more than 1024 transit files')
+        with self._db:
+            self._db.execute(
+                'INSERT OR REPLACE INTO repack_files(role, path, identity, nrows,'
+                ' target_slot, cell_source_slot, cell_target_slot) '
+                "VALUES ('transit', ?, ?, ?, NULL, ?, ?)",
+                (str(cell_path), fragment.identity, fragment.rows,
+                 source_slot, target_slot))
+            source_left = self._db.execute(
+                'SELECT COUNT(*) FROM repack_cells c WHERE c.source_slot = ? '
+                'AND NOT EXISTS (SELECT 1 FROM repack_files f WHERE f.path = c.path)',
+                (source_slot,)).fetchone()[0]
+            retire = ()
+            if source_left == 0:
+                source_path = str(entries[source_slot][2])
+                self._db.execute('INSERT OR IGNORE INTO repack_retire(path) VALUES (?)',
+                                 (source_path,))
+                if Path(source_path).exists():
+                    retire = (Path(source_path),)
+        return RepackResult(retire, False, ())
+
+    def _advance_target(self):
+        targets = self._db.execute(
+            'SELECT slot, path, nrows FROM repack_targets ORDER BY slot').fetchall()
+        target_slot = None
+        target_path_s = None
+        for slot, path_s, _nrows in targets:
+            built = self._db.execute(
+                "SELECT 1 FROM repack_files WHERE role='target' AND target_slot=?",
+                (slot,)).fetchone()
+            if built is None:
+                target_slot, target_path_s = slot, path_s
+                break
+        if target_slot is None:
+            return self._finalize_repack()
+        target_path = Path(target_path_s)
+        planned = [(o, i, s) for o, i, s in self._db.execute(
+            'SELECT origin, item, score FROM repack_target_rows WHERE target_slot=? '
+            'ORDER BY score DESC, origin, item', (target_slot,))]
+        planned_map = {(o, i): s for o, i, s in planned}
+
+        cell_rows_all = []
+        cell_paths = [row[0] for row in self._db.execute(
+            'SELECT path FROM repack_cells WHERE target_slot = ? ORDER BY source_slot',
+            (target_slot,))]
+        for cell_path_s in cell_paths:
+            record = self._db.execute(
+                'SELECT identity, nrows FROM repack_files WHERE path = ?',
+                (cell_path_s,)).fetchone()
+            if record is None:  # pragma: no cover - schedule ordering prevents this
+                raise RankingUnavailable(Path(cell_path_s).name)
+            cell_fragment = Fragment(Path(cell_path_s), record[0], record[1])
+            rows = read_fragment(cell_fragment, None, MAX_FRAGMENT_ROWS + 1)
+            if len(rows) > MAX_FRAGMENT_ROWS:
+                raise ValueError(f'transit file {Path(cell_path_s).name} too large')
+            src_slot = self._db.execute(
+                'SELECT source_slot FROM repack_cells WHERE path = ?',
+                (cell_path_s,)).fetchone()[0]
+            expected_cell = self._cell_expected_rows(src_slot, target_slot)
+            if {(o, i): s for o, i, s in rows} != \
+                    {(o, i): s for o, i, s in expected_cell}:
+                raise RankingUnavailable(Path(cell_path_s).name)
+            cell_rows_all.extend(rows)
+        if {(o, i): s for o, i, s in cell_rows_all} != planned_map:
+            raise RankingUnavailable(target_path.name)
+
+        _n_total, budget = self._repack_budget()
+        if self._repack_copy_row_total() + len(cell_rows_all) > budget:
+            raise RuntimeError('rolling repack capacity budget exceeded')
+
+        fragment, verified = self._publish_repack_file(target_path, cell_rows_all)
+        if {(o, i): s for o, i, s in verified} != planned_map:
+            raise RankingUnavailable(target_path.name)
+
+        retire_paths = [p for p in cell_paths if Path(p).exists()]
+        with self._db:
+            self._db.execute(
+                'INSERT OR REPLACE INTO repack_files(role, path, identity, nrows,'
+                ' target_slot, cell_source_slot, cell_target_slot) '
+                "VALUES ('target', ?, ?, ?, ?, NULL, NULL)",
+                (str(target_path), fragment.identity, fragment.rows, target_slot))
+            for cell_path_s in cell_paths:
+                self._db.execute('INSERT OR IGNORE INTO repack_retire(path) VALUES (?)',
+                                  (cell_path_s,))
+        return RepackResult(self._sorted_paths(retire_paths), False, ())
+
+    def _finalize_repack(self):
+        targets = self._db.execute(
+            'SELECT slot, path FROM repack_targets ORDER BY slot').fetchall()
+        descriptors = []
+        # Every target must be complete and readable through read_fragment,
+        # with identity and every row (tail included) matching the plan.
+        for slot, path_s in targets:
+            record = self._db.execute(
+                "SELECT identity, nrows FROM repack_files WHERE role='target' "
+                'AND target_slot=?', (slot,)).fetchone()
+            if record is None:
+                raise RankingUnavailable(Path(path_s).name)
+            fragment = Fragment(Path(path_s), record[0], record[1])
+            rows = read_fragment(fragment, None, MAX_FRAGMENT_ROWS + 1)
+            expected = {(o, i): s for o, i, s in self._db.execute(
+                'SELECT origin, item, score FROM repack_target_rows WHERE target_slot=?',
+                (slot,))}
+            if len(rows) > MAX_FRAGMENT_ROWS or \
+                    {(o, i): s for o, i, s in rows} != expected:
+                raise RankingUnavailable(Path(path_s).name)
+            descriptors.append(fragment)
+
+        # All old layout files and every relay transit file must be actually
+        # reclaimed before the new layout is published.
+        gone_paths = [entry[2] for entry in self._layout()]
+        gone_paths.extend(row[0] for row in self._db.execute('SELECT path FROM repack_cells'))
+        still_present = [p for p in gone_paths if Path(p).exists() or Path(p).is_symlink()]
+        if still_present:
+            with self._db:
+                for path_s in still_present:
+                    self._db.execute('INSERT OR IGNORE INTO repack_retire(path) VALUES (?)',
+                                     (path_s,))
+            return RepackResult(self._sorted_paths(still_present), False, ())
+
+        entries, layout_rows = [], []
+        for slot, fragment in enumerate(descriptors):
+            entries.append(('fragment', str(Path(fragment.path).absolute()),
+                            fragment.identity, None, fragment.rows))
+            for origin, item, score in self._db.execute(
+                    'SELECT origin, item, score FROM repack_target_rows WHERE target_slot=?',
+                    (slot,)):
+                layout_rows.append((origin, item, score, slot))
+        plan = self._active_repack()
+        workdir = Path(plan[1]) if plan is not None else None
+        with self._db:
+            self._db.execute('DELETE FROM fragments')
+            self._db.execute('DELETE FROM layout_rows')
+            self._db.executemany('INSERT INTO fragments VALUES (?,?,?,?,?,?)',
+                                 [(slot, *entry) for slot, entry in enumerate(entries)])
+            self._db.executemany('INSERT INTO layout_rows VALUES (?,?,?,?)', layout_rows)
+            self._db.execute('DELETE FROM repack_plan')
+            self._db.execute('DELETE FROM repack_targets')
+            self._db.execute('DELETE FROM repack_target_rows')
+            self._db.execute('DELETE FROM repack_cells')
+            self._db.execute('DELETE FROM repack_files')
+            self._db.execute('DELETE FROM repack_retire')
+        self._board = None
+        if workdir is not None:
+            try:
+                os.rmdir(workdir)
+            except OSError:
+                pass
+        return RepackResult((), True, tuple(descriptors))
+
+    def _repack_file_identities(self, role, target_slot, source_slot, cell_target_slot):
+        if role == 'target':
+            return {(origin, item) for origin, item in self._db.execute(
+                'SELECT origin, item FROM repack_target_rows WHERE target_slot=?',
+                (target_slot,))}
+        return {(origin, item) for origin, item in self._db.execute(
+            'SELECT l.origin, l.item FROM layout_rows l '
+            'JOIN repack_target_rows t ON t.origin = l.origin AND t.item = l.item '
+            'WHERE l.slot = ? AND t.target_slot = ?',
+            (source_slot, cell_target_slot))}
+
     def open_cursor(self):
         """Open a new reader at the start of the ranking; returns an opaque token."""
         self._require_open()
@@ -764,26 +1266,40 @@ class RankCatalog:
             raise ValueError('count must be an integer from 1 to 32')
         if read is None:
             read = read_fragment
-        row = self._db.execute('SELECT origin,item,score FROM cursors WHERE token=?',
-                               (cursor,)).fetchone()
-        if row is None:
-            raise ValueError('unknown cursor')
-        position = None if row[0] is None else (row[0], row[1], row[2])
-        if position is None:
-            found = self._db.execute(
-                'SELECT origin,item,score,slot FROM layout_rows'
-                ' ORDER BY score DESC,origin,item LIMIT ?', (count + 1,)).fetchall()
-        else:
-            origin, item, score = position
-            found = self._db.execute(
-                'SELECT origin,item,score,slot FROM layout_rows WHERE score<?'
-                ' OR (score=? AND origin>?) OR (score=? AND origin=? AND item>?)'
-                ' ORDER BY score DESC,origin,item LIMIT ?',
-                (score, score, origin, score, origin, item, count + 1)).fetchall()
-        page, done = found[:count], len(found) <= count
-        if not page:
-            return Page((), True)
-        tail = _sort_key(page[-1][:3])
+        with self._lock:
+            row = self._db.execute('SELECT origin,item,score FROM cursors WHERE token=?',
+                                   (cursor,)).fetchone()
+            if row is None:
+                raise ValueError('unknown cursor')
+            position = None if row[0] is None else (row[0], row[1], row[2])
+            if position is None:
+                found = self._db.execute(
+                    'SELECT origin,item,score,slot FROM layout_rows'
+                    ' ORDER BY score DESC,origin,item LIMIT ?', (count + 1,)).fetchall()
+            else:
+                origin, item, score = position
+                found = self._db.execute(
+                    'SELECT origin,item,score,slot FROM layout_rows WHERE score<?'
+                    ' OR (score=? AND origin>?) OR (score=? AND origin=? AND item>?)'
+                    ' ORDER BY score DESC,origin,item LIMIT ?',
+                    (score, score, origin, score, origin, item, count + 1)).fetchall()
+            page, done = found[:count], len(found) <= count
+            if not page:
+                return Page((), True)
+            tail = _sort_key(page[-1][:3])
+            page_limit = count + 1
+            if self._active_repack() is None:
+                delivered = self._read_primary_page(page, position, tail, read, page_limit)
+            else:
+                delivered = self._read_repack_page(page, position, tail, read, page_limit)
+            last = delivered[-1]
+            with self._db:
+                self._db.execute('UPDATE cursors SET origin=?,item=?,score=? WHERE token=?',
+                                 (last[0], last[1], last[2], cursor))
+            return Page(tuple(delivered), done)
+
+    def _read_primary_page(self, page, position, tail, read, limit):
+        """The original per-layout-slot verification read path."""
         wanted = {}
         for origin, item, score, slot in page:
             wanted.setdefault(slot, []).append((origin, item, score))
@@ -791,17 +1307,99 @@ class RankCatalog:
         delivered = []
         for slot, expect in wanted.items():
             descriptor = descriptors[slot]
-            rows = read(descriptor, position, count + 1)
+            rows = read(descriptor, position, limit)
             mine = [row for row in rows if _sort_key(row) <= tail]
             if mine != expect:
                 raise RankingUnavailable(Path(descriptor.path).name)
             delivered.extend(mine)
         delivered.sort(key=_sort_key)
-        last = delivered[-1]
-        with self._db:
-            self._db.execute('UPDATE cursors SET origin=?,item=?,score=? WHERE token=?',
-                             (last[0], last[1], last[2], cursor))
-        return Page(tuple(delivered), done)
+        return delivered
+
+    def _read_repack_page(self, page, position, tail, read, limit):
+        """Read a page while a rolling repack is active.
+
+        Every published layout file is still a candidate, and every verified
+        repack relay/target copy holding a page identity is also tried, each
+        physical file at most once per page with at most ``limit`` rows.  A
+        row is delivered from the first good read that matches the catalog's
+        sealed values; if all of its copies fail, RankingUnavailable names a
+        physical file that was actually attempted.
+        """
+        expected = [(origin, item, score) for origin, item, score, _slot in page]
+        expected_map = {(origin, item): score for origin, item, score in expected}
+        page_ids = set(expected_map)
+
+        candidates = []
+        seen_paths = set()
+
+        def add_candidate(descriptor):
+            key = str(Path(descriptor.path).absolute())
+            if key not in seen_paths:
+                seen_paths.add(key)
+                candidates.append(descriptor)
+
+        # Published layout slots, in the same page/slot order as the baseline
+        # path so the primary copy is attempted first.
+        wanted_slots = []
+        for _origin, _item, _score, slot in page:
+            if slot not in wanted_slots:
+                wanted_slots.append(slot)
+        descriptors = {entry[0]: _descriptor(entry) for entry in self._layout()}
+        for slot in wanted_slots:
+            add_candidate(descriptors[slot])
+
+        # Verified repack physical copies that can supply a page row.
+        for record in self._db.execute(
+                'SELECT path, identity, nrows, role, target_slot,'
+                ' cell_source_slot, cell_target_slot FROM repack_files ORDER BY file_id'):
+            path_s, identity, nrows, role, target_slot, source_slot, cell_slot = record
+            key = str(Path(path_s).absolute())
+            if key in seen_paths:
+                continue
+            identities = self._repack_file_identities(
+                role, target_slot, source_slot, cell_slot)
+            if identities & page_ids:
+                add_candidate(Fragment(Path(path_s), identity, nrows))
+
+        coverage = {}
+        first_failure = None
+        attempted_names = []
+        for descriptor in candidates:
+            name = Path(descriptor.path).name
+            attempted_names.append(name)
+            try:
+                rows = read(descriptor, position, limit)
+            except RankingUnavailable as error:
+                if first_failure is None:
+                    first_failure = error
+                continue
+            contrib = []
+            try:
+                for row in rows:
+                    origin, item, score = row
+                    if type(score) is not int:
+                        raise ValueError('score must be an integer')
+                    if _sort_key((origin, item, score)) <= tail \
+                            and (origin, item) in expected_map:
+                        contrib.append((origin, item, score))
+            except (TypeError, ValueError):
+                if first_failure is None:
+                    first_failure = RankingUnavailable(name)
+                continue
+            if any(expected_map[(origin, item)] != score
+                   for origin, item, score in contrib):
+                # A readable but mismatching copy is not a verified replica.
+                if first_failure is None:
+                    first_failure = RankingUnavailable(name)
+                continue
+            for row in contrib:
+                coverage.setdefault((row[0], row[1]), row)
+
+        if any(identity not in coverage for identity in expected_map):
+            if first_failure is not None:
+                raise first_failure
+            raise RankingUnavailable(attempted_names[0] if attempted_names else 'catalog')
+        return [coverage[(origin, item)] for origin, item, _score in expected]
 
     def _board_commitment(self):
         self._require_open()
@@ -904,9 +1502,10 @@ class RankCatalog:
 
     def close(self):
         """Close this catalog object; saved readers stay usable after reopening."""
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
 
 # --- Sealed ranking checkpoints and offline-verifiable exports -------------
