@@ -1500,6 +1500,182 @@ class RankCatalog:
             raise RuntimeError('rank export proof exceeds 24 KiB')
         return rows, proof
 
+    # --- Additional-signal boosts -----------------------------------------
+
+    def seal_boost(self, path, signal, origin, entries):
+        """Publish one immutable additional-score shard for a registered origin.
+
+        `signal` is the signal name and `origin` must be a logical source
+        already registered in this catalog's verified sealed facts.  `entries`
+        is a list/tuple of at most 4096 distinct `(item, boost)` pairs; every
+        item must be a sealed logical row of `origin` and every boost a plain
+        integer from 1 to 1_000_000 (booleans rejected).  An empty batch is
+        legal and publishes an all-zero partition with `maximum == 0`.
+
+        Validation reads only catalog metadata, so the original sealed shard
+        files may be offline.  Any invalid input or an already occupied target
+        path raises ValueError before anything is published or overwritten.
+        Returns an immutable :class:`BoostShard` bound to this catalog's
+        current rank checkpoint.
+        """
+        self._require_open()
+        _check_name(signal, 'signal')
+        _check_name(origin, 'origin')
+        if not isinstance(path, (str, os.PathLike)) or isinstance(path, bytes):
+            raise ValueError('path must be a filesystem path string')
+        path = Path(path).absolute()
+        if path == self.path:
+            raise ValueError('boost path must differ from the catalog database')
+        if path.exists() or path.is_symlink():
+            raise ValueError(f'boost path is already occupied: {path}')
+        if not path.parent.is_dir():
+            raise ValueError(f'boost directory does not exist: {path.parent}')
+        if not isinstance(entries, (list, tuple)):
+            raise ValueError('entries must be a list or tuple of (item, boost)')
+        if len(entries) > MAX_BOOST_ENTRIES:
+            raise ValueError(f'a boost batch holds at most {MAX_BOOST_ENTRIES} entries')
+        known_origins = self._origins()
+        if origin not in known_origins:
+            raise ValueError(f'unknown registered origin {origin!r}')
+
+        parsed, seen_items = [], set()
+        for entry in entries:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError('each boost entry must be a (item, boost) pair')
+            item, boost = entry
+            _check_name(item, 'item')
+            if type(boost) is not int or not MIN_BOOST_VALUE <= boost <= MAX_BOOST_VALUE:
+                raise ValueError('boost must be an integer from 1 to 1000000; booleans are rejected')
+            if item in seen_items:
+                raise ValueError(f'duplicate boost item {item!r} within one batch')
+            seen_items.add(item)
+            sealed = self._db.execute(
+                'SELECT 1 FROM layout_rows WHERE origin=? AND item=?',
+                (origin, item)).fetchone()
+            if sealed is None:
+                raise ValueError(
+                    f'item {(origin, item)!r} is not a sealed logical row of this origin')
+            parsed.append((item, boost))
+
+        checkpoint = self.rank_checkpoint()
+        identity = uuid.uuid4().hex
+        maximum = max((boost for _, boost in parsed), default=0)
+        with TemporaryDirectory(dir=path.parent) as staging:
+            staged = Path(staging) / 'boost.db'
+            with closing(sqlite3.connect(staged)) as db, db:
+                db.execute('CREATE TABLE boosts (item TEXT PRIMARY KEY,'
+                           ' boost INTEGER NOT NULL CHECK (boost BETWEEN 1 AND 1000000))')
+                db.execute('CREATE INDEX boost_order ON boosts(boost DESC, item)')
+                db.executemany('INSERT INTO boosts VALUES (?,?)', parsed)
+                db.execute('CREATE TABLE manifest (identity TEXT NOT NULL, signal TEXT NOT NULL,'
+                           ' origin TEXT NOT NULL, checkpoint TEXT NOT NULL, maximum INTEGER NOT NULL)')
+                db.execute('INSERT INTO manifest VALUES (?,?,?,?,?)',
+                           (identity, signal, origin, checkpoint, maximum))
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                raise ValueError(f'boost path is already occupied: {path}') from None
+        return BoostShard(path=path, identity=identity, checkpoint=checkpoint,
+                          signal=signal, origin=origin, maximum=maximum)
+
+    def boosted_top(self, origins, boosts, count, budget, *,
+                    point_read=None, prefix_read=None):
+        """Exact top-`count` ranking with one or two additional-signal sets.
+
+        Returns a tuple of `(origin, item, base, total)` ordered by
+        `(-total, origin, item)`, where `base` is the original sealed score
+        and `total` is the exact Python integer `base + sum of selected
+        boosts`.  All descriptor and argument validation happens before any
+        boost read.  Evidence is acquired only through `point_read` /
+        `prefix_read` (defaulting to :func:`read_boost_points` and
+        :func:`read_boost_prefix`); each point call charges its item count and
+        each prefix call charges its requested limit against `budget`,
+        including short, zero and failed requests.  Raises
+        :class:`BoostQueryIncomplete` when the exact slice cannot be certified
+        in quota.
+        """
+        self._require_open()
+        if point_read is None:
+            point_read = read_boost_points
+        if prefix_read is None:
+            prefix_read = read_boost_prefix
+
+        if not isinstance(origins, (list, tuple)):
+            raise ValueError('origins must be a list or tuple')
+        if not 1 <= len(origins) <= MAX_BOOST_ORIGINS:
+            raise ValueError(f'origins must hold between 1 and {MAX_BOOST_ORIGINS} entries')
+        known_origins = self._origins()
+        origin_list, seen_origins = [], set()
+        for origin in origins:
+            if not isinstance(origin, str):
+                raise ValueError('every origin must be a string')
+            _check_name(origin, 'origin')
+            if origin in seen_origins:
+                raise ValueError('origins must be distinct')
+            seen_origins.add(origin)
+            if origin not in known_origins:
+                raise ValueError(f'unknown registered origin {origin!r}')
+            origin_list.append(origin)
+
+        if type(count) is not int or not 1 <= count <= MAX_BOOST_COUNT:
+            raise ValueError(f'count must be an integer from 1 to {MAX_BOOST_COUNT}; booleans rejected')
+        if type(budget) is not int or not 1 <= budget <= MAX_BOOST_BUDGET:
+            raise ValueError(
+                f'budget must be an integer from 1 to {MAX_BOOST_BUDGET}; booleans rejected')
+
+        if not isinstance(boosts, (list, tuple)):
+            raise ValueError('boosts must be a list or tuple of BoostShard descriptors')
+        if not 1 <= len(boosts) <= MAX_BOOST_ORIGINS * MAX_BOOST_SIGNALS:
+            raise ValueError(
+                f'boosts must hold between 1 and {MAX_BOOST_ORIGINS * MAX_BOOST_SIGNALS} descriptors')
+        checkpoint = self.rank_checkpoint()
+        partitions, combo_seen, signal_set = [], set(), set()
+        for shard in boosts:
+            if not isinstance(shard, BoostShard):
+                raise ValueError('every boost entry must be a BoostShard descriptor')
+            _check_name(shard.signal, 'signal')
+            _check_name(shard.origin, 'origin')
+            if not isinstance(shard.identity, str) or not shard.identity:
+                raise ValueError('BoostShard.identity must be a nonempty string')
+            if not isinstance(shard.checkpoint, str) or len(shard.checkpoint) != 64:
+                raise ValueError('BoostShard.checkpoint must be the 64-hex catalog checkpoint')
+            if type(shard.maximum) is not int or not 0 <= shard.maximum <= MAX_BOOST_VALUE:
+                raise ValueError('BoostShard.maximum must be an integer from 0 to 1000000')
+            if not isinstance(shard.path, (str, os.PathLike)) or isinstance(shard.path, bytes):
+                raise ValueError('BoostShard.path must be a filesystem path')
+            if shard.checkpoint != checkpoint:
+                raise ValueError('boost descriptor is not bound to this catalog sealed checkpoint')
+            if shard.origin not in seen_origins:
+                raise ValueError(f'boost descriptor for unselected origin {shard.origin!r}')
+            combo = (shard.origin, shard.signal)
+            if combo in combo_seen:
+                raise ValueError(f'duplicate boost partition for combo {combo!r}')
+            combo_seen.add(combo)
+            signal_set.add(shard.signal)
+            partitions.append(_BoostPartition(shard))
+        if not 1 <= len(signal_set) <= MAX_BOOST_SIGNALS:
+            raise ValueError(f'boosts must cover between 1 and {MAX_BOOST_SIGNALS} distinct signals')
+        signals = sorted(signal_set)
+        expected_combos = {(origin, signal)
+                           for origin in origin_list for signal in signals}
+        if combo_seen != expected_combos:
+            missing = sorted(expected_combos - combo_seen)
+            extra = sorted(combo_seen - expected_combos)
+            raise ValueError(
+                'boosts must provide exactly one descriptor per selected origin/signal '
+                f'combo; missing={missing} extra={extra}')
+        partitions.sort(key=lambda part: (part.shard.origin, part.shard.signal,
+                                          str(Path(part.shard.path).absolute())))
+
+        placeholders = ','.join('?' for _ in origin_list)
+        board_rows = tuple(self._db.execute(
+            'SELECT origin,item,score FROM layout_rows WHERE origin IN ('
+            + placeholders + ')', origin_list).fetchall())
+        if not board_rows:
+            raise ValueError('selected origins have no sealed ranking rows')
+        return _boosted_top_solve(board_rows, partitions, signals, count, budget,
+                                 point_read, prefix_read)
+
     def close(self):
         """Close this catalog object; saved readers stay usable after reopening."""
         with self._lock:
@@ -1907,3 +2083,331 @@ def verify_rank_export(checkpoint, origins, count, rows, proof):
         return True
     except Exception:
         return False
+
+
+# --- Additional-signal boost publication, reading and exact boosted top-K ----
+
+MAX_BOOST_ENTRIES = 4096
+MAX_BOOST_READ_ITEMS = 16
+MIN_BOOST_VALUE = 1
+MAX_BOOST_VALUE = 1_000_000
+MAX_BOOST_ORIGINS = 32
+MAX_BOOST_SIGNALS = 2
+MAX_BOOST_COUNT = 16
+MAX_BOOST_BUDGET = 128
+
+
+class BoostUnavailable(Exception):
+    """A boost partition file is missing, unreadable or fails its binding.
+
+    `signal` and `origin` identify the partition that could not be read.
+    """
+
+    def __init__(self, signal, origin, detail='unreadable or descriptor binding mismatch'):
+        self.signal = signal
+        self.origin = origin
+        super().__init__(
+            f'boost partition signal={signal!r} origin={origin!r} is unavailable: {detail}')
+
+
+class BoostQueryIncomplete(Exception):
+    """The boosted top-K could not be certified with the available evidence.
+
+    `reason` is ``'unavailable'`` when an already attempted partition may still
+    change the result (then `signal`/`origin` name one such partition), or
+    ``'budget'`` when the read quota ran out without a blocking outage (then
+    both fields are ``None``).
+    """
+
+    def __init__(self, reason, signal=None, origin=None):
+        if reason not in ('unavailable', 'budget'):
+            raise ValueError("reason must be 'unavailable' or 'budget'")
+        self.reason = reason
+        self.signal = signal
+        self.origin = origin
+        if reason == 'unavailable':
+            message = (f'boosted query incomplete: partition {signal!r}/{origin!r} '
+                       'is unavailable and its unresolved values may change the result')
+        else:
+            message = 'boosted query incomplete: read budget exhausted before the ranking was certified'
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class BoostShard:
+    """Immutable descriptor of one published additional-score partition."""
+
+    path: Path
+    identity: str
+    checkpoint: str
+    signal: str
+    origin: str
+    maximum: int
+
+
+def _open_boost_manifest(shard):
+    """Open a boost file read-only and verify its manifest binds the descriptor.
+
+    Returns the open connection; raises BoostUnavailable on any read or
+    binding failure.
+    """
+    if not isinstance(shard, BoostShard):
+        raise ValueError('expected a BoostShard descriptor')
+    path = Path(shard.path).absolute()
+    try:
+        uri = path.as_uri() + '?mode=ro'
+        db = sqlite3.connect(uri, uri=True, timeout=2)
+        try:
+            meta = db.execute(
+                'SELECT identity,signal,origin,checkpoint,maximum FROM manifest').fetchone()
+        except sqlite3.DatabaseError:
+            db.close()
+            raise
+        if meta != (shard.identity, shard.signal, shard.origin,
+                    shard.checkpoint, shard.maximum):
+            db.close()
+            raise BoostUnavailable(shard.signal, shard.origin,
+                                   'manifest does not match the bound descriptor')
+        return db
+    except BoostUnavailable:
+        raise
+    except sqlite3.DatabaseError as error:
+        raise BoostUnavailable(shard.signal, shard.origin) from error
+    except OSError as error:
+        raise BoostUnavailable(shard.signal, shard.origin) from error
+
+
+def read_boost_points(shard, items):
+    """Return one `(item, boost)` pair per requested item, in input order.
+
+    `items` holds 1..16 distinct legal names; items absent from the partition
+    return boost 0.  A missing, unreadable or identity-binding-mismatched file
+    raises :class:`BoostUnavailable`.
+    """
+    if not isinstance(shard, BoostShard):
+        raise ValueError('shard must be a BoostShard descriptor')
+    if not isinstance(items, (list, tuple)):
+        raise ValueError('items must be a list or tuple')
+    if not 1 <= len(items) <= MAX_BOOST_READ_ITEMS:
+        raise ValueError(f'items must hold between 1 and {MAX_BOOST_READ_ITEMS} names')
+    wanted, seen = [], set()
+    for item in items:
+        _check_name(item, 'item')
+        if item in seen:
+            raise ValueError('items must be distinct')
+        seen.add(item)
+        wanted.append(item)
+    db = _open_boost_manifest(shard)
+    try:
+        placeholders = ','.join('?' for _ in wanted)
+        found = dict(db.execute(
+            f'SELECT item, boost FROM boosts WHERE item IN ({placeholders})',
+            wanted).fetchall())
+    except sqlite3.DatabaseError as error:
+        raise BoostUnavailable(shard.signal, shard.origin) from error
+    finally:
+        db.close()
+    return tuple((item, found.get(item, 0)) for item in wanted)
+
+
+def read_boost_prefix(shard, after, limit):
+    """Read positive boosts in `(-boost, item)` order as `(entries, done)`.
+
+    `entries` is at most `limit` `(item, boost)` tuples; `after` is the last
+    complete `(item, boost)` of the previous page and excludes that row and
+    everything before it; ``None`` starts at the top.  `limit` is an integer
+    from 1 to 16 and booleans are rejected.  `done` is true when no positive
+    row remains after the returned page.
+    """
+    if not isinstance(shard, BoostShard):
+        raise ValueError('shard must be a BoostShard descriptor')
+    if type(limit) is not int or not 1 <= limit <= MAX_BOOST_READ_ITEMS:
+        raise ValueError(f'limit must be an integer from 1 to {MAX_BOOST_READ_ITEMS}; booleans rejected')
+    after_item = after_boost = None
+    if after is not None:
+        if not isinstance(after, (list, tuple)) or len(after) != 2:
+            raise ValueError('after must be None or a complete (item, boost) pair')
+        after_item, after_boost = after
+        _check_name(after_item, 'after item')
+        if type(after_boost) is not int or not MIN_BOOST_VALUE <= after_boost <= MAX_BOOST_VALUE:
+            raise ValueError('after boost must be an integer from 1 to 1000000')
+    db = _open_boost_manifest(shard)
+    try:
+        # One extra row distinguishes a full page from a tail-exhausted page.
+        fetch_limit = limit + 1
+        if after is None:
+            rows = db.execute(
+                'SELECT item, boost FROM boosts ORDER BY boost DESC, item ASC LIMIT ?',
+                (fetch_limit,)).fetchall()
+        else:
+            rows = db.execute(
+                'SELECT item, boost FROM boosts WHERE boost < ?'
+                ' OR (boost = ? AND item > ?)'
+                ' ORDER BY boost DESC, item ASC LIMIT ?',
+                (after_boost, after_boost, after_item, fetch_limit)).fetchall()
+    except sqlite3.DatabaseError as error:
+        raise BoostUnavailable(shard.signal, shard.origin) from error
+    finally:
+        db.close()
+    entries = tuple((item, boost) for item, boost in rows[:limit])
+    done = len(rows) <= limit
+    return entries, done
+
+
+class _BoostPartition:
+    """Mutable evidence state for one selected (origin, signal) combo."""
+
+    __slots__ = ('shard', 'known', 'done', 'probed', 'failed')
+
+    def __init__(self, shard):
+        self.shard = shard
+        self.known = {}   # item -> exactly observed boost (including explicit zeros)
+        self.done = False  # a prefix scan certified that every positive row was seen
+        self.probed = False  # at least one prefix probe request was issued
+        self.failed = None  # first BoostUnavailable raised by a read callback
+
+    def exact_boost(self, item):
+        """Return the pinned boost, or None when the item is still unknown."""
+        if item in self.known:
+            return self.known[item]
+        if self.done or self.shard.maximum == 0:
+            # A completed positive-only prefix lists every nonzero entry; an
+            # empty batch's trusted maximum of zero bounds every value to 0.
+            return 0
+        return None
+
+
+def _boosted_top_solve(board_rows, partitions, signals, count, budget,
+                       point_read, prefix_read):
+    """Certify the exact boosted top-`count` slice inside the read quota.
+
+    The certification invariant is interval-based: every row has a possible
+    total interval [base + sum of pinned boosts, base + sum of per-partition
+    upper bounds].  Sorting rows by their best possible key
+    ``(-upper_total, origin, item)`` gives an optimistic candidate slice; once
+    every row of that slice has an exactly known total, the tie-break proof
+    shows no outside row can displace it.  Evidence calls are chosen to pin
+    those candidates while probing every partition once with a cost-1 prefix
+    request so outages are discovered and charged.
+    """
+    by_key = {(part.shard.origin, part.shard.signal): part for part in partitions}
+    spent = 0
+
+    def charge(cost):
+        nonlocal spent
+        if spent + cost > budget:
+            return False
+        spent += cost
+        return True
+
+    def run_point(part, items):
+        items = tuple(items)
+        if not charge(len(items)):
+            return False
+        try:
+            result = point_read(part.shard, items)
+        except BoostUnavailable as error:
+            if part.failed is None:
+                part.failed = error
+            return True
+        for item, boost in result:
+            part.known[item] = boost
+        return True
+
+    def run_prefix_probe(part):
+        if not charge(1):
+            return False
+        part.probed = True
+        try:
+            entries, done = prefix_read(part.shard, None, 1)
+        except BoostUnavailable as error:
+            if part.failed is None:
+                part.failed = error
+            return True
+        for item, boost in entries:
+            part.known[item] = boost
+        if done:
+            part.done = True
+        return True
+
+    def statistics():
+        stats = []
+        for origin, item, base in board_rows:
+            low_total = base
+            high_total = base
+            exact = True
+            for signal in signals:
+                part = by_key[(origin, signal)]
+                pinned = part.exact_boost(item)
+                if pinned is None:
+                    exact = False
+                    high_total += part.shard.maximum
+                else:
+                    low_total += pinned
+                    high_total += pinned
+            stats.append((origin, item, base, low_total, high_total, exact))
+        return stats
+
+    while True:
+        stats = statistics()
+        # Best-case key ordering: each unknown boost takes its trusted upper
+        # bound, and the full (-total, origin, item) tie-break is applied.
+        optimistic = sorted(stats, key=lambda s: (-s[4], s[0], s[1]))
+        candidates = optimistic[:count]
+
+        if all(stat[5] for stat in candidates):
+            chosen = sorted(candidates, key=lambda s: (-s[3], s[0], s[1]))
+            return tuple((origin, item, base, total)
+                         for origin, item, base, total, _high, _exact in chosen)
+
+        # First contact with each partition via a cheap one-row prefix probe;
+        # this both discovers the leading positive boost and records outages.
+        unprobed = [part for part in partitions if not part.probed]
+        if unprobed and spent < budget:
+            run_prefix_probe(unprobed[0])
+            continue
+
+        if spent >= budget:
+            break
+
+        # Targeted point reads for the missing boosts of candidate rows.
+        needs = {}
+        first_gap_part = None
+        for stat in candidates:
+            if stat[5]:
+                continue
+            origin, item = stat[0], stat[1]
+            for signal in signals:
+                part = by_key[(origin, signal)]
+                if part.exact_boost(item) is None:
+                    needs.setdefault(part, [])
+                    if item not in needs[part]:
+                        needs[part].append(item)
+                    if first_gap_part is None:
+                        first_gap_part = part
+        if first_gap_part is None:
+            break
+        wanted = needs[first_gap_part]
+        take = min(len(wanted), MAX_BOOST_READ_ITEMS, budget - spent)
+        if take <= 0:
+            break
+        run_point(first_gap_part, wanted[:take])
+
+    # Evidence is insufficient.  Classify the failure: an attempted partition
+    # whose unresolved values still touch an optimistic top-K candidate makes
+    # the outage the blocking cause; otherwise the quota is the cause.
+    stats = statistics()
+    optimistic = sorted(stats, key=lambda s: (-s[4], s[0], s[1]))
+    candidates = optimistic[:count]
+    for part in partitions:
+        if part.failed is None:
+            continue
+        for stat in candidates:
+            origin, item = stat[0], stat[1]
+            if origin != part.shard.origin:
+                continue
+            candidate_part = by_key.get((origin, part.shard.signal))
+            if candidate_part is part and part.exact_boost(item) is None:
+                raise BoostQueryIncomplete(
+                    'unavailable', part.shard.signal, part.shard.origin)
+    raise BoostQueryIncomplete('budget')

@@ -190,6 +190,59 @@ assert not verify_rank_export(checkpoint, ['west.db', 'north.db'], 2,
                               single_rows, single_proof)
 ```
 
+# Additional-signal boosts and quota-bounded boosted top-K
+
+Independent publishers generate additional scores per logical source (for example `fresh` and `affinity`). `catalog.seal_boost(path, signal, origin, entries)` publishes one immutable SQLite partition from at most 4,096 `(item, boost)` pairs: `item` must be a sealed logical row of the registered `origin` (validated against the catalog's verified `layout_rows`, so the original shard files may be offline), items are unique in the batch, and `boost` is a plain integer from 1 to 1,000,000 (booleans rejected). An empty batch is legal and publishes an all-zero partition with `maximum == 0`. Invalid input or an occupied target path raises `ValueError` before any file is written or overwritten. The returned frozen `BoostShard` carries absolute `path`, unique `identity`, the catalog `rank_checkpoint()` it binds, `signal`, `origin` and the actual `maximum` (0 for an empty batch). Re-publishing the same signal/origin to a new path issues a new descriptor; a query keeps using exactly the descriptor it received, and a same-source/same-score file placed at the old path with a different identity fails the binding check.
+
+Two read entries serve the search side. `read_boost_points(shard, items)` takes 1–16 distinct legal names and returns one `(item, boost)` per request in input order, with 0 for unlisted items. `read_boost_prefix(shard, after, limit)` reads only positive boosts in `(-boost, item)` order and returns `(entries, done)` for 1–16 rows; `after` is the previous complete `(item, boost)` and excludes that row and everything before it. Both verify the actual file against every field bound by the descriptor; a missing, unreadable or mismatched file raises `BoostUnavailable` with `.signal` and `.origin` naming the partition.
+
+`catalog.boosted_top(origins, boosts, count, budget, *, point_read=None, prefix_read=None)` returns `(origin, item, base, total)` tuples ordered by `(-total, origin, item)`, where `base` is the original sealed score (never a `apply_scores` correction) and `total` is an exact Python integer. `origins` is 1–32 distinct registered origins; `boosts` is the list of 1–64 `BoostShard` descriptors covering exactly one shard per selected origin × 1–2 distinct signals (the cartesian product, no duplicates or extra origins), and every descriptor must bind this catalog's checkpoint. All of that validation raises `ValueError` before any read callback runs. `count` is 1–16 and `budget` is 1–128, both plain integers (booleans rejected).
+
+The query reaches boost entries only through the two read callbacks (defaulting to the module readers); a point call charges `len(items)` and a prefix call charges its requested `limit`, including short returns, zeros and failed requests, and the planner never lets the cumulative charge cross `budget`. Descriptor upper bounds (`maximum`) are used as evidence without reading. It returns as soon as the exact top slice is certified; a partition that is unreadable but whose bounds cannot change the answer is tolerated. If evidence is insufficient it raises `BoostQueryIncomplete` without a partial board: `reason='unavailable'` with `.signal`/`.origin` naming an already attempted partition that may still affect the result, or `reason='budget'` with both fields `None`. On `BoostQueryIncomplete`, retry the same request with a larger `budget` (or after restoring the named partition and obtaining a fresh descriptor if the checkpoint changed); failed calls already consumed quota, so prefer raising the budget for a retry rather than repeating the same plan.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ranking import (BoostQueryIncomplete, RankCatalog, read_boost_points,
+                     read_boost_prefix, seal)
+
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    east = seal(root / 'east.db', [('early', 110), ('tail', 1)])
+    west = seal(root / 'west.db',
+                [('anchor', 100), ('runner', 112), ('low', 10)])
+    catalog = RankCatalog.create(root / 'catalog.db', [east, west])
+
+    east_boost = catalog.seal_boost(root / 'east-fresh.db', 'fresh', 'east.db',
+                                   [('early', 19)])
+    west_boost = catalog.seal_boost(root / 'west-fresh.db', 'fresh', 'west.db',
+                                    [('low', 31), ('anchor', 30)])
+
+    print(read_boost_points(west_boost, ['anchor', 'runner', 'low']))
+    print(read_boost_prefix(west_boost, None, 2))
+
+    top = catalog.boosted_top(['east.db', 'west.db'],
+                              [east_boost, west_boost], 1, 4)
+    assert top == (('west.db', 'anchor', 100, 130),)
+
+    try:
+        catalog.boosted_top(['west.db'], [west_boost], 1, 1)
+    except BoostQueryIncomplete as error:
+        # quota too small: raise the budget and retry the identical request
+        assert error.reason == 'budget' and error.signal is None
+        top = catalog.boosted_top(['west.db'], [west_boost], 1, 8)
+        assert top == (('west.db', 'anchor', 100, 130),)
+    catalog.close()
+```
+
+`demo_boost.py` runs this flow (including the budget rejection and retry) locally; `test_rank_boost.py` encodes the three acceptance fixtures — the east outage with the west/anchor delivery at quota 4, the early:19→20 same-total tie that blocks with `reason='unavailable'` and its recovery to east/early at 130, the mix.db two-signal quota-3 hybrid read plan (fresh prefix probe plus an affinity point read for `anchor`, certifying the 32 score-95 rows by bound), plus publication errors, prefix tie pagination, impostor identity replacement, checkpoint rejection before callbacks, equivalent re-shard with close/reopen and offline sealed files, and the `apply_scores` allocation-only semantics.
+
+```sh
+python3 -B demo_boost.py
+python3 -B test_rank_boost.py
+```
+
 Python 3.9+ and the standard library. Run on a local filesystem supporting hard links.
 
 ```sh
