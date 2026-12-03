@@ -44,6 +44,75 @@ catalog.close()
 .venv/bin/python -B demo_catalog.py
 ```
 
+# 换进程时保住翻页连接：rank_service.py
+
+`rank_service.py` 在现有 `RankCatalog` 之上提供一个只监听 loopback 的本机排名服务和不间断换代入口。`RankService(catalog_path, view, page_size)` 在启动时拉起第一个**真实工作进程**（`rank_service.py --worker` 子进程，每个响应里的 `pid` 都是实际执行命令的工作进程 OS PID），主管进程持有监听 socket 与全部 TCP 连接、负责逐行组帧和“连接 → 目录游标”绑定；工作进程打开同一个目录库，用给定视图目录实际读取分片。`page_size` 必须是 1–32 的普通整数（`True`/`False` 被拒绝）；`view` 必须是绝对路径目录。启动后 `service.address` 是可直接传给 `socket.create_connection` 的 `('127.0.0.1', 系统分配端口)`；最多同时接受 8 条客户连接，每条连接至多绑定一个读者；`service.close()` 回收监听 socket、全部连接和工作进程。
+
+线上协议是逐行 UTF-8 JSON（命令为区分大小写的 ASCII 行，可任意拆分写入或一次多行）：
+
+- `OPEN\n`：为该连接从头建立读者，回 `{"ok":true,"pid":<pid>}`；重复 `OPEN` 回 `invalid` 且不重置原位置。
+- `NEXT\n`：按封存榜逻辑顺序返回下一页，`{"ok":true,"pid":<pid>,"rows":[[origin,item,score],...],"done":<bool>}`；末页之后再 `NEXT` 仍得到 `rows: []`、`done: true` 的空末页。
+- `CLOSE\n`：释放本连接读者，回 `{"ok":true,"pid":<pid>}`，连接可再次 `OPEN`；客户端断开同样释放读者。
+- `OPEN` 重复、无读者时 `NEXT`/`CLOSE`、未知命令或非法完整帧回 `{"ok":false,"pid":<pid>,"error":"invalid"}`，读者位置不变。单行累积超过 64 字节仍无换行时直接关闭该连接并释放读者。
+- 实际分页时，目录库描述的每个物理分片都从 `view / 描述符的 basename` 读取，沿用描述符绑定的身份（shard 的 identity+ceiling / fragment 的 identity+rows）和现有 `read_fragment` 校验语义；服务绝不从其他目录、目录库里的逻辑行或预检结果直接交付。文件缺少、身份不符或不可读导致本页失败时回 `{"ok":false,"pid":<pid>,"error":"unavailable","shard":"<分片 basename>"}`，游标不前进，同一连接可放回文件后重试同一页。
+
+运维接管入口 `service.rotate(view)` 同步返回 `RotateResult(switched, pid, shard)`（三个属性只读），同一服务内的 rotate 串行执行；`service.status()` 返回只读快照 `ServiceStatus(pid, partial_bytes)`，其中 `partial_bytes` 是服务已观察到但尚未组成完整帧的输入字节总数（允许短暂滞后，运维不能借此消费客户输入）。换代在 IO 线程的命令边界决定：此前解析出的完整命令都已同步执行完（旧进程已提交的 `NEXT` 游标位置持久在目录库中，即使响应还在发送），而未执行命令和不完整帧仍留在主管的连接缓冲里，不会提前执行或被预读成页。每次 rotate 都新起一个候选工作进程，用新视图对**每个打开读者当前位置的下一页**做一次真实文件读取与身份核验（非推进式 `preview_next_page`，不写游标、不产生客户响应；空末页不读文件）：
+
+- 任一读者的下一页文件不可用/身份不符：返回 `switched=False`、`pid` 仍是旧工作进程号、`shard` 为其中一个阻塞分片的 basename；候选进程立即回收，旧进程、原 TCP 连接、读者位置和未完成输入全部继续有效，可对同一视图重试。
+- 全部读者预检通过：切换工作进程句柄，旧工作进程优雅退出并被 `waitpid` 回收后才返回 `switched=True`、`pid=<新进程号>`、`shard=None`。监听地址、已建立连接、响应顺序、半帧和游标位置都不变；接管不等待客户补完半帧，之后收到的完整命令（包括把半帧补成的命令）只由新进程按当时文件状态重新实读。
+- 候选进程自身初始化失败时 `rotate` 抛 `RuntimeError`，旧服务同样保留。
+
+下面的本地例子（与 `demo_rank_service.py` 同一流程，全部使用临时目录与 loopback，无需外部服务）演示启动、翻页、指定候选视图以及处理接管拒绝：
+
+```python
+import os, socket, json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from ranking import RankCatalog, seal
+from rank_service import RankService
+
+with TemporaryDirectory() as temp:
+    root = Path(temp)
+    old_view, cand_view = root / 'old_view', root / 'cand_view'
+    old_view.mkdir(); cand_view.mkdir()
+    east = seal(old_view / 'east.db', [('lead', 100)])
+    west = seal(old_view / 'west.db', [('next', 90), ('tail', 80)])
+    catalog = RankCatalog.create(root / 'catalog.db', [east, west])
+    catalog.close()
+    os.link(old_view / 'west.db', cand_view / 'west.db')  # 候选只挂同身份 west
+
+    service = RankService(root / 'catalog.db', old_view, page_size=1)
+    print(service.address, service.status().pid)
+
+    def call(command):
+        s = socket.create_connection(service.address)
+        f = s.makefile('rb')
+        s.sendall(command.encode())
+        return s, f, json.loads(f.readline())
+
+    # 真实用法中每条连接持有自己的 socket；这里仅示意单次调用。
+    # A、B 分别 OPEN；A 先翻完 east.db/lead，并写入半帧 b'NE' 后
+    # 轮询 service.status().partial_bytes == 2。
+    rejected = service.rotate(cand_view)
+    if not rejected.switched:
+        # 例如 RotateResult(switched=False, pid=<旧PID>, shard='east.db')
+        print('接管被拒绝，阻塞分片:', rejected.shard, '旧 PID:', rejected.pid)
+        # 旧服务与所有连接继续可用：让仍需要 east 的读者在原连接继续 NEXT，
+        # 等两个读者都越过 east.db 后，对同一 cand_view 再 rotate 一次。
+        taken = service.rotate(cand_view)
+        print('接管成功:', taken.switched, '新 PID:', taken.pid)
+    service.close()  # 回收监听 socket、连接与新旧工作进程
+```
+
+完整验收脚本（开 A/B 两条真实连接、半帧可观察等待、第一次拒绝、原连接接管、`XT\nNEXT\n` 补帧后依次收到 `west.db/next:90`（done=false）与 `west.db/tail:80`（done=true）、移走/放回候选 `west.db` 的 unavailable 与重试恢复）可直接运行：
+
+```sh
+python3 -B demo_rank_service.py
+python3 -B -m unittest test_rank_service -v
+```
+
+`test_rank_service.py` 共 14 个用例，全部走真实进程与 socket，并用 `status().partial_bytes` 和响应行等待顺序，不使用定长睡眠制造时序；覆盖协议帧拆分/批量、64 字节溢出关连接并释放读者、断连释放游标、8 连接上限、布尔 page_size 拒绝、身份不符预检拒绝、拒绝后同视图重试、`close()` 回收端口与工作进程等。
+
 # Rolling repack under a one-shard spare capacity
 
 `catalog.begin_repack(targets)` registers a rolling regrouping without writing any row file. `targets` is 1–32 `(path, identities)` entries; each target path is absolute, unused and distinct from the catalog database and the current shard paths (basenames distinct too), each target holds 1–4096 `(origin, item)` identities under the same name rules, and the identity sets partition the current sealed board exactly (each identity once). Any invalid plan, an existing unfinished plan, or a path conflict raises `ValueError` and leaves the old state and files untouched; while a plan is active the legacy `replace` also raises `ValueError`. The plan is stored in the catalog database, so `close()`/reopen continues it.

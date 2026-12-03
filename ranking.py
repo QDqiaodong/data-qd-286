@@ -1267,36 +1267,57 @@ class RankCatalog:
         if read is None:
             read = read_fragment
         with self._lock:
-            row = self._db.execute('SELECT origin,item,score FROM cursors WHERE token=?',
-                                   (cursor,)).fetchone()
-            if row is None:
-                raise ValueError('unknown cursor')
-            position = None if row[0] is None else (row[0], row[1], row[2])
-            if position is None:
-                found = self._db.execute(
-                    'SELECT origin,item,score,slot FROM layout_rows'
-                    ' ORDER BY score DESC,origin,item LIMIT ?', (count + 1,)).fetchall()
-            else:
-                origin, item, score = position
-                found = self._db.execute(
-                    'SELECT origin,item,score,slot FROM layout_rows WHERE score<?'
-                    ' OR (score=? AND origin>?) OR (score=? AND origin=? AND item>?)'
-                    ' ORDER BY score DESC,origin,item LIMIT ?',
-                    (score, score, origin, score, origin, item, count + 1)).fetchall()
-            page, done = found[:count], len(found) <= count
-            if not page:
-                return Page((), True)
-            tail = _sort_key(page[-1][:3])
-            page_limit = count + 1
-            if self._active_repack() is None:
-                delivered = self._read_primary_page(page, position, tail, read, page_limit)
-            else:
-                delivered = self._read_repack_page(page, position, tail, read, page_limit)
-            last = delivered[-1]
-            with self._db:
-                self._db.execute('UPDATE cursors SET origin=?,item=?,score=? WHERE token=?',
-                                 (last[0], last[1], last[2], cursor))
-            return Page(tuple(delivered), done)
+            page = self._read_next_page(cursor, count, read)
+            if page.rows:
+                last = page.rows[-1]
+                with self._db:
+                    self._db.execute('UPDATE cursors SET origin=?,item=?,score=? WHERE token=?',
+                                     (last[0], last[1], last[2], cursor))
+            return page
+
+    def preview_next_page(self, cursor, count, *, read=None):
+        """Return exactly the page :meth:`next_page` would deliver.
+
+        The cursor row is never written, so a rotation preflight can really
+        read and identity-check every open reader's next page against a
+        candidate file view without moving any reader or producing a response.
+        An empty last page returns ``Page((), True)`` without touching files.
+        """
+        self._require_open()
+        if type(count) is not int or not 1 <= count <= 32:
+            raise ValueError('count must be an integer from 1 to 32')
+        if read is None:
+            read = read_fragment
+        with self._lock:
+            return self._read_next_page(cursor, count, read)
+
+    def _read_next_page(self, cursor, count, read):
+        row = self._db.execute('SELECT origin,item,score FROM cursors WHERE token=?',
+                               (cursor,)).fetchone()
+        if row is None:
+            raise ValueError('unknown cursor')
+        position = None if row[0] is None else (row[0], row[1], row[2])
+        if position is None:
+            found = self._db.execute(
+                'SELECT origin,item,score,slot FROM layout_rows'
+                ' ORDER BY score DESC,origin,item LIMIT ?', (count + 1,)).fetchall()
+        else:
+            origin, item, score = position
+            found = self._db.execute(
+                'SELECT origin,item,score,slot FROM layout_rows WHERE score<?'
+                ' OR (score=? AND origin>?) OR (score=? AND origin=? AND item>?)'
+                ' ORDER BY score DESC,origin,item LIMIT ?',
+                (score, score, origin, score, origin, item, count + 1)).fetchall()
+        page, done = found[:count], len(found) <= count
+        if not page:
+            return Page((), True)
+        tail = _sort_key(page[-1][:3])
+        page_limit = count + 1
+        if self._active_repack() is None:
+            delivered = self._read_primary_page(page, position, tail, read, page_limit)
+        else:
+            delivered = self._read_repack_page(page, position, tail, read, page_limit)
+        return Page(tuple(delivered), done)
 
     def _read_primary_page(self, page, position, tail, read, limit):
         """The original per-layout-slot verification read path."""
